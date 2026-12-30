@@ -205,6 +205,8 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "rs_filter": "All",
     "filter_ltp_on": True,
     "filter_ltp_val": 1500.0,
+    "min_strike": 1000.0,
+    "max_lot": 300.0,
     "show_idx_tb": True,
     "show_meter_band": True,
     "meter_lower": 60.0,
@@ -228,6 +230,9 @@ DEFAULT_FILTERS: Dict[str, Any] = {
         "bo": True,
         "rs": True,
         "ext": True,
+        "tv_scrip": True,
+        "tp_scrip": True,
+        "broker_scrip": False,
     },
 }
 
@@ -924,9 +929,15 @@ def _run_spot_or_index_scan(instruments, cfg, provider, access_token, ws_creds, 
             rec["upstox_key"] = inst.get("upstox_key", "")
             rec["definedge_key"] = inst.get("definedge_key", "")
             rec["aliceblue_key"] = inst.get("aliceblue_key", "")
-            rec["Tradingview Scrip"] = f"NSE:{inst.get('nse_symbol', sym).replace(' ', '_')},"
-            rec["Trade Point Scrip"] = f"{sym}-EQ"
-            rec["Broker Scrip"] = f"{sym} EQ"
+            is_idx_row = (
+                cache_label == "indices"
+                or str(inst.get("upstox_key", "")).startswith("NSE_INDEX|")
+                or sym.upper() in {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYFPI", "NIFTYNXT50"}
+            )
+            tv_base = inst.get("nse_symbol", sym).replace(" ", "_")
+            rec["Tradingview Scrip"] = f"NSE:{tv_base},"
+            rec["Trade Point Scrip"] = sym if is_idx_row else f"{sym}-EQ"
+            rec["Broker Scrip"] = sym if is_idx_row else f"{sym} EQ"
             rows.append(rec)
     return pd.DataFrame(rows) if rows else pd.DataFrame()
 
@@ -994,6 +1005,19 @@ def _run_fo_scan(df_fo, cfg, provider, access_token, ws_creds, df_bench, fetch_l
 # =====================================================================
 # FILTERING
 # =====================================================================
+def _filter_fo_by_strike_lot(df_fo: pd.DataFrame, cfg: Dict[str, Any]) -> pd.DataFrame:
+    if df_fo is None or df_fo.empty:
+        return pd.DataFrame() if df_fo is None else df_fo
+    out = df_fo.copy()
+    min_strk = float(cfg.get("min_strike", 0.0) or 0.0)
+    max_lot = float(cfg.get("max_lot", 0.0) or 0.0)
+    if min_strk > 0 and "StrikePrice" in out.columns:
+        out = out[pd.to_numeric(out["StrikePrice"], errors="coerce") >= min_strk]
+    if max_lot > 0 and "Lot Size" in out.columns:
+        out = out[pd.to_numeric(out["Lot Size"], errors="coerce") <= max_lot]
+    return out
+
+
 def _apply_filters(df: pd.DataFrame, cfg: Dict[str, Any], quick_chip: str = "All", is_option: bool = False) -> pd.DataFrame:
     if df.empty:
         return df
@@ -1001,8 +1025,9 @@ def _apply_filters(df: pd.DataFrame, cfg: Dict[str, Any], quick_chip: str = "All
     q = str(cfg.get("search", "")).strip().upper()
     if q:
         out = out[out["Symbol"].astype(str).str.upper().str.contains(q, na=False)]
-    if cfg["filter_ltp_on"] and not is_option:
-        out = out[out["LTP"] >= float(cfg["filter_ltp_val"])]
+    if cfg.get("filter_ltp_on") and not is_option and "LTP" in out.columns:
+        ltp_num = pd.to_numeric(out["LTP"], errors="coerce")
+        out = out[ltp_num >= float(cfg.get("filter_ltp_val", 0.0) or 0.0)]
     if cfg["min_score"] > 0 and "Score" in out.columns:
         out = out[out["Score"] >= int(cfg["min_score"])]
     if cfg["bias_filter"] == "Bullish ▲":
@@ -1322,6 +1347,251 @@ def _mini_ribbon_svg(mar_short: list, mar_long: list) -> str:
 
 
 # =====================================================================
+# SHARED JS: SPREADSHEET CELL/COLUMN SELECTION + TRADINGVIEW CTX MENU
+# =====================================================================
+_SELECTION_AND_CTX_JS = r"""
+(function initSelAndCtx() {
+  const tbl = document.querySelector("table.rf, table.he");
+  if (!tbl) return;
+  const tbody = tbl.querySelector("tbody");
+  if (!tbody) return;
+
+  let toast = pDoc.getElementById("rf-global-toast");
+  if (!toast) {
+    toast = pDoc.createElement("div");
+    toast.id = "rf-global-toast";
+    pDoc.body.appendChild(toast);
+  }
+  let toastTimer = null;
+  function showToast(msg) {
+    toast.textContent = msg;
+    toast.style.display = "block";
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.style.display = "none"; }, 1300);
+  }
+
+  function writeClipboard(txt, label) {
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.top = "0";
+    ta.style.left = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+    document.body.removeChild(ta);
+    if (ok) {
+      showToast(label);
+      return;
+    }
+    try {
+      const clip = (pWin.navigator && pWin.navigator.clipboard) || navigator.clipboard;
+      if (clip && clip.writeText) {
+        clip.writeText(txt).then(() => showToast(label)).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  let anchorPos = null;
+  let focusPos = null;
+  let isDragging = false;
+
+  function getCellPos(td) {
+    if (!td || !td.parentElement) return null;
+    const rows = Array.from(tbody.querySelectorAll("tr"));
+    const r = rows.indexOf(td.parentElement);
+    const c = td.cellIndex;
+    if (r < 0 || c < 0) return null;
+    return { r, c };
+  }
+
+  function clearSelection() {
+    tbody.querySelectorAll("td.cell-sel, td.cell-anchor").forEach(el => {
+      el.classList.remove("cell-sel", "cell-anchor");
+    });
+    anchorPos = null;
+    focusPos = null;
+  }
+
+  function applySelection() {
+    tbody.querySelectorAll("td.cell-sel, td.cell-anchor").forEach(el => {
+      el.classList.remove("cell-sel", "cell-anchor");
+    });
+    if (!anchorPos || !focusPos) return;
+    const r1 = Math.min(anchorPos.r, focusPos.r);
+    const r2 = Math.max(anchorPos.r, focusPos.r);
+    const c1 = Math.min(anchorPos.c, focusPos.c);
+    const c2 = Math.max(anchorPos.c, focusPos.c);
+    const rows = tbody.querySelectorAll("tr");
+    for (let r = r1; r <= r2; r++) {
+      const tr = rows[r];
+      if (!tr) continue;
+      for (let c = c1; c <= c2; c++) {
+        const cell = tr.children[c];
+        if (!cell) continue;
+        cell.classList.add("cell-sel");
+        if (r === anchorPos.r && c === anchorPos.c) cell.classList.add("cell-anchor");
+      }
+    }
+  }
+
+  function getSelectedText() {
+    if (!anchorPos || !focusPos) return { text: "", count: 0 };
+    const r1 = Math.min(anchorPos.r, focusPos.r);
+    const r2 = Math.max(anchorPos.r, focusPos.r);
+    const c1 = Math.min(anchorPos.c, focusPos.c);
+    const c2 = Math.max(anchorPos.c, focusPos.c);
+    const rows = tbody.querySelectorAll("tr");
+    const lines = [];
+    let count = 0;
+    for (let r = r1; r <= r2; r++) {
+      const tr = rows[r];
+      if (!tr) continue;
+      const vals = [];
+      for (let c = c1; c <= c2; c++) {
+        const cell = tr.children[c];
+        if (!cell) continue;
+        vals.push(cell.textContent.trim());
+        count++;
+      }
+      lines.push(vals.join("\t"));
+    }
+    return { text: lines.join("\n"), count };
+  }
+
+  function copySelected(ev) {
+    const res = getSelectedText();
+    if (!res.count) return;
+    const lbl = "Copied " + res.count + (res.count === 1 ? " cell" : " cells");
+    if (ev && ev.clipboardData) {
+      ev.preventDefault();
+      ev.clipboardData.setData("text/plain", res.text);
+      showToast(lbl);
+      return;
+    }
+    writeClipboard(res.text, lbl);
+  }
+
+  tbody.addEventListener("mousedown", e => {
+    if (e.button !== 0) return;
+    const td = e.target.closest("td");
+    if (!td) return;
+    const pos = getCellPos(td);
+    if (!pos) return;
+    e.preventDefault();
+    window.focus();
+    if (e.shiftKey && anchorPos) {
+      focusPos = pos;
+    } else {
+      anchorPos = pos;
+      focusPos = pos;
+      isDragging = true;
+    }
+    applySelection();
+  });
+
+  tbody.addEventListener("mouseenter", e => {
+    if (!isDragging || !anchorPos) return;
+    const td = e.target.closest("td");
+    if (!td) return;
+    const pos = getCellPos(td);
+    if (!pos) return;
+    focusPos = pos;
+    applySelection();
+  }, true);
+
+  document.addEventListener("mouseup", () => { isDragging = false; });
+
+  // Click any main header cell to select its entire column (ready for Ctrl+C!)
+  const hdrRows = tbl.querySelectorAll("thead tr");
+  const mainHdrRow = hdrRows[hdrRows.length - 1];
+  if (mainHdrRow) {
+    Array.from(mainHdrRow.querySelectorAll("th")).forEach(th => {
+      th.title = "Click to select entire column (Ctrl+C to copy)";
+      th.addEventListener("click", () => {
+        const colIdx = th.cellIndex;
+        const rows = tbody.querySelectorAll("tr");
+        if (!rows.length || colIdx < 0) return;
+        window.focus();
+        anchorPos = { r: 0, c: colIdx };
+        focusPos = { r: rows.length - 1, c: colIdx };
+        applySelection();
+        showToast("Selected " + rows.length + " rows · Press Ctrl+C to copy");
+      });
+    });
+  }
+
+  // Right-click TradingView context menu (exact Q-Trendfilter style!)
+  function openTvCtx(tvRaw, clientX, clientY) {
+    const sym = String(tvRaw || "").trim().replace(/,+$/, "").trim();
+    if (!sym || sym === "—") return;
+    hideOwnPop();
+    const chartUrl = "https://in.tradingview.com/chart/?symbol=" + encodeURIComponent(sym) + "&interval=" + encodeURIComponent(SCAN_TF);
+    const sel = getSelectedText();
+    let html =
+      '<div class="ctx-hdr">' + esc(sym) + '</div>' +
+      '<a href="' + chartUrl + '" target="_blank" rel="noopener noreferrer" data-ctx-close="1">📈 Open Chart (' + esc(SCAN_TF) + ')</a>' +
+      '<button type="button" id="rf-global-copy-btn">📋 Copy Ticker</button>';
+    if (sel.count > 1) {
+      html += '<button type="button" id="rf-global-copy-sel-btn">📑 Copy Selected (' + sel.count + ' cells)</button>';
+    }
+    ctx.innerHTML = html;
+    const cbtn = pDoc.getElementById("rf-global-copy-btn");
+    if (cbtn) cbtn.addEventListener("click", () => { writeClipboard(sym, "Copied " + sym); ctx.style.display = "none"; });
+    const sbtn = pDoc.getElementById("rf-global-copy-sel-btn");
+    if (sbtn) sbtn.addEventListener("click", () => { copySelected(null); ctx.style.display = "none"; });
+    ctx.querySelectorAll("[data-ctx-close]").forEach(a => a.addEventListener("click", () => setTimeout(() => { ctx.style.display = "none"; }, 30)));
+    const pt = toParentPt(clientX, clientY);
+    const vw = pWin.innerWidth || window.innerWidth;
+    const vh = pWin.innerHeight || window.innerHeight;
+    ctx.style.display = "block";
+    const mw = ctx.offsetWidth || 210;
+    const mh = ctx.offsetHeight || 115;
+    let left = pt.x + 4, top = pt.y + 4;
+    if (left + mw > vw - 8) left = Math.max(8, pt.x - mw - 4);
+    if (top + mh > vh - 8) top = Math.max(8, pt.y - mh - 4);
+    ctx.style.left = left + "px";
+    ctx.style.top = top + "px";
+  }
+
+  tbody.addEventListener("contextmenu", e => {
+    const td = e.target.closest("td.tv-cell, td.sym-cell");
+    if (!td) return;
+    const tvSym = td.getAttribute("data-tv") || td.textContent;
+    if (!tvSym || tvSym.trim() === "—") return;
+    e.preventDefault();
+    e.stopPropagation();
+    openTvCtx(tvSym, e.clientX, e.clientY);
+  });
+
+  document.addEventListener("mousedown", e => { if (!ctx.contains(e.target)) ctx.style.display = "none"; });
+  document.addEventListener("keydown", e => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+      if (anchorPos && focusPos) {
+        e.preventDefault();
+        copySelected(null);
+      }
+    } else if (e.key === "Escape") {
+      ctx.style.display = "none";
+      clearSelection();
+    }
+  });
+  document.addEventListener("copy", e => {
+    if (anchorPos && focusPos) copySelected(e);
+  });
+  const wrap = document.querySelector(".wrap");
+  if (wrap) wrap.addEventListener("scroll", () => { ctx.style.display = "none"; });
+  window.addEventListener("pagehide", hideOwnPop);
+  window.addEventListener("beforeunload", hideOwnPop);
+  window.addEventListener("blur", hideOwnPop);
+})();
+"""
+
+
+# =====================================================================
 # INTERACTIVE HTML SCANNER TABLE + RICH HOVER CHART & RIBBON TABLES
 # =====================================================================
 def _build_table_html(
@@ -1358,6 +1628,9 @@ def _build_table_html(
     if cf["bo"]: headers.append(f"BO:{cfg['bo_period']}")
     if cf["rs"]: headers.append("RS50%")
     if cf["ext"]: headers.append("Ext")
+    if cf.get("tv_scrip", True): headers.append("Tradingview Scrip")
+    if cf.get("tp_scrip", True): headers.append("Trade Point Scrip")
+    if cf.get("broker_scrip", False): headers.append("Broker Scrip")
 
     rows_html: List[str] = []
     pop_data: Dict[str, Any] = {}
@@ -1515,6 +1788,16 @@ def _build_table_html(
             else:
                 cells.append('<td class="muted">—</td>')
 
+        if cf.get("tv_scrip", True):
+            tv_val = str(r.get("Tradingview Scrip", "") or "")
+            cells.append(f'<td class="tv-cell" data-tv="{html_lib.escape(tv_val.rstrip(",").strip())}" title="Right-click for TradingView chart / copy">{html_lib.escape(tv_val)}</td>')
+        if cf.get("tp_scrip", True):
+            tp_val = str(r.get("Trade Point Scrip", "") or "")
+            cells.append(f'<td class="scrip-cell">{html_lib.escape(tp_val)}</td>')
+        if cf.get("broker_scrip", False):
+            brk_val = str(r.get("Broker Scrip", "") or "")
+            cells.append(f'<td class="scrip-cell">{html_lib.escape(brk_val)}</td>')
+
         rows_html.append(f'<tr class="rf-row" data-rid="{rid}">{"".join(cells)}</tr>')
 
     thead = "".join(f"<th>{html_lib.escape(h)}</th>" for h in headers)
@@ -1530,16 +1813,27 @@ table.rf thead th {{
   padding: 7px 6px; text-align: left; font-weight: 700; font-size: 10.2px;
   text-transform: uppercase; letter-spacing: 0.02em;
   white-space: nowrap; border-bottom: 1px solid {t['border']};
+  cursor: pointer; user-select: none; -webkit-user-select: none;
 }}
 table.rf tbody td {{
   padding: 5.5px 6px; border-bottom: 1px solid {t['border']};
   white-space: nowrap; font-variant-numeric: tabular-nums;
+  user-select: none; -webkit-user-select: none; cursor: default;
+}}
+table.rf tbody td.cell-sel {{
+  box-shadow: inset 0 0 0 9999px rgba(37, 99, 235, 0.14) !important;
+}}
+table.rf tbody td.cell-anchor {{
+  outline: 2px solid #2563eb;
+  outline-offset: -2px;
 }}
 table.rf tbody tr:last-child td {{ border-bottom: none; }}
 table.rf tbody tr {{ transition: background 0.1s ease; }}
 table.rf tbody tr:hover {{ background: {t['row_hover']}; }}
 .sym-name {{ font-weight: 800; color: {t['text']}; }}
 .sym-cell {{ cursor: default; }}
+.tv-cell {{ font-size: 10.6px; color: {t['kpi_blue']}; font-weight: 600; cursor: context-menu; }}
+.scrip-cell {{ font-size: 10.6px; color: {t['muted']}; font-weight: 600; }}
 .num {{ text-align: right; }}
 .muted {{ color: {t['muted']}; }}
 .pill {{ display: inline-block; padding: 2px 7px; border-radius: 999px; font-weight: 800; font-size: 10.6px; }}
@@ -1585,9 +1879,8 @@ table.mar tr.is-m5-dn td {{ background: rgba(100,116,139,0.06); }}
 .ctx-hdr {{ font-size: 10.5px; font-weight: 700; color: {t['muted']}; padding: 5px 10px 3px; border-bottom: 1px solid {t['border']}; margin-bottom: 2px; }}
 </style></head><body>
 <div class="wrap"><table class="rf"><thead><tr>{thead}</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>
-<div id="rf-pop"></div>
-<div id="rf-ctx"></div>
 <script>
+const OWNER_ID = {json.dumps(f"tbl_{key_prefix}")};
 const DATA = {json.dumps(pop_data)};
 const CHARTS = {json.dumps(chart_data)};
 const SCAN_TF = {json.dumps(str(cfg['scan_tf']))};
@@ -1596,8 +1889,87 @@ const T = {{
   grid: {json.dumps(t['chart_grid'])},
   axis: {json.dumps(t['chart_axis'])},
 }};
-const pop = document.getElementById("rf-pop");
-const ctx = document.getElementById("rf-ctx");
+const PORTAL_CSS = `
+#rf-global-pop, #rf-global-pop * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+#rf-global-pop {{
+  display: none; position: fixed; z-index: 2147483000; pointer-events: none;
+  background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 12px;
+  box-shadow: 0 22px 48px rgba(15,23,42,0.28); padding: 11px; color: {t['text']};
+  max-width: min(97vw, 1180px); max-height: 94vh; overflow: auto; line-height: 1.35;
+}}
+#rf-global-pop .pop-hdr {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 6px; margin-bottom: 7px; border-bottom: 1px solid {t['border']}; }}
+#rf-global-pop .pop-title {{ font-weight: 800; font-size: 13.5px; color: {t['text']}; }}
+#rf-global-pop .pop-sub {{ font-size: 11.2px; color: {t['muted']}; font-weight: 600; }}
+#rf-global-pop .pop-body {{ display: flex; gap: 10px; align-items: flex-start; }}
+#rf-global-pop .pop-tbls {{ display: flex; gap: 7px; flex-shrink: 0; }}
+#rf-global-pop table.mar {{ border-collapse: separate; border-spacing: 0; font-size: 10.4px; border: 1px solid {t['border']}; border-radius: 8px; overflow: hidden; min-width: 118px; width: auto; margin: 0; }}
+#rf-global-pop table.mar th {{ background: {t['tbl_head']}; color: {t['tbl_head_txt']}; padding: 4px 7px; font-weight: 800; white-space: nowrap; text-align: left; font-size: 10px; border: none; border-bottom: 1px solid {t['border']}; }}
+#rf-global-pop table.mar td {{ padding: 3.5px 6px; border: none; border-bottom: 1px solid {t['border']}; white-space: nowrap; font-variant-numeric: tabular-nums; line-height: 1.25; background: transparent; }}
+#rf-global-pop table.mar tbody tr:last-child td {{ border-bottom: none; }}
+#rf-global-pop table.mar tr.is-ltp td {{ background: rgba(37,99,235,0.08); color: #1d4ed8; font-weight: 800; }}
+#rf-global-pop table.mar tr.is-brk td {{ background: rgba(245,158,11,0.08); }}
+#rf-global-pop table.mar tr.is-m5 td {{ background: rgba(16,185,129,0.07); }}
+#rf-global-pop table.mar tr.is-m5-dn td {{ background: rgba(100,116,139,0.06); }}
+#rf-global-pop .mar-bar-wrap {{ width: 32px; height: 5px; border-radius: 999px; background: rgba(148,163,184,0.22); overflow: hidden; display: inline-block; vertical-align: middle; margin: 0 3px; }}
+#rf-global-pop .mar-bar {{ height: 100%; border-radius: 999px; }}
+#rf-global-pop .mar-tag {{ font-size: 9px; font-weight: 800; padding: 1px 4px; border-radius: 999px; margin-left: 3px; vertical-align: middle; }}
+#rf-global-pop .mar-lbl {{ text-align: left; font-weight: 700; color: {t['text']}; }}
+#rf-global-pop .mar-val {{ text-align: right; font-weight: 700; }}
+#rf-global-pop .pop-foot {{ font-size: 10.8px; color: {t['muted']}; margin-top: 6px; }}
+#rf-global-pop .tri-grid {{ display: flex; gap: 8px; align-items: flex-start; }}
+#rf-global-pop .leg-card {{ border: 1px solid {t['border']}; border-radius: 9px; padding: 6px; background: {t['chart_bg']}; }}
+#rf-global-pop .leg-hdr {{ display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; font-size: 11px; }}
+#rf-global-pop .leg-title {{ font-weight: 800; color: {t['text']}; }}
+#rf-global-pop .leg-sub {{ font-size: 10px; color: {t['muted']}; font-weight: 600; }}
+#rf-global-ctx, #rf-global-ctx * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+#rf-global-ctx {{
+  display: none; position: fixed; z-index: 2147483001;
+  background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 8px;
+  box-shadow: 0 12px 28px rgba(15,23,42,0.26); padding: 4px; min-width: 190px;
+}}
+#rf-global-ctx a, #rf-global-ctx button {{
+  display: block; width: 100%; text-align: left; background: transparent; border: none;
+  padding: 7px 10px; font-size: 12px; font-weight: 600; color: {t['text']}; text-decoration: none; cursor: pointer; border-radius: 6px;
+}}
+#rf-global-ctx a:hover, #rf-global-ctx button:hover {{ background: {t['row_hover']}; }}
+#rf-global-ctx .ctx-hdr {{ font-size: 10.5px; font-weight: 700; color: {t['muted']}; padding: 5px 10px 3px; border-bottom: 1px solid {t['border']}; margin-bottom: 2px; }}
+#rf-global-toast {{
+  position: fixed; bottom: 16px; right: 18px; z-index: 2147483002; display: none;
+  background: #1d4ed8; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 11.5px; font-weight: 700; padding: 6px 12px; border-radius: 7px;
+  box-shadow: 0 6px 18px rgba(15,23,42,0.24); pointer-events: none;
+}}
+`;
+const pWin = (() => {{
+  try {{
+    if (window.parent && window.parent !== window && window.parent.document && window.parent.document.body) return window.parent;
+  }} catch (err) {{}}
+  return window;
+}})();
+const pDoc = pWin.document;
+let pStyle = pDoc.getElementById("rf-global-portal-css");
+if (!pStyle) {{ pStyle = pDoc.createElement("style"); pStyle.id = "rf-global-portal-css"; pDoc.head.appendChild(pStyle); }}
+pStyle.textContent = PORTAL_CSS;
+let pop = pDoc.getElementById("rf-global-pop");
+if (!pop) {{ pop = pDoc.createElement("div"); pop.id = "rf-global-pop"; pDoc.body.appendChild(pop); }}
+let ctx = pDoc.getElementById("rf-global-ctx");
+if (!ctx) {{ ctx = pDoc.createElement("div"); ctx.id = "rf-global-ctx"; pDoc.body.appendChild(ctx); }}
+if (!pWin.__rfCtxDismissBound) {{
+  pWin.__rfCtxDismissBound = true;
+  pDoc.addEventListener("click", ev => {{ if (!ctx.contains(ev.target)) ctx.style.display = "none"; }});
+  pDoc.addEventListener("scroll", () => {{ if (pop.dataset.owner) pop.style.display = "none"; }}, true);
+}}
+function toParentPt(x, y) {{
+  if (pWin === window) return {{ x, y }};
+  try {{
+    const fe = window.frameElement;
+    if (fe) {{ const r = fe.getBoundingClientRect(); return {{ x: r.left + x, y: r.top + y }}; }}
+  }} catch (err) {{}}
+  return {{ x, y }};
+}}
+function hideOwnPop() {{
+  if (pop.dataset.owner === OWNER_ID) pop.style.display = "none";
+}}
 function esc(s) {{ return String(s ?? "").replace(/[&<>"']/g, m => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m])); }}
 
 function renderMar(rows, title) {{
@@ -1641,9 +2013,10 @@ function renderMar(rows, title) {{
 function renderSvg(ch) {{
   if (!ch || !ch.bars || ch.bars.length < 3) return "";
   const bars = ch.bars, n = bars.length;
-  const W = 470, H = 282;
+  const vw = (typeof pWin !== "undefined" ? pWin.innerWidth : window.innerWidth) || 1200;
+  const W = vw < 840 ? Math.max(260, Math.min(470, vw - 335)) : 470, H = vw < 840 ? 252 : 282;
   const lPad = 8, rPad = 52, pw = W - lPad - rPad;
-  const pTop = 20, pH = 140, smTop = 172, smH = 44, rsTop = 226, rsH = 40;
+  const pTop = 20, pH = Math.round(H * 0.49), smTop = pTop + pH + 12, smH = Math.round(H * 0.16), rsTop = smTop + smH + 10, rsH = H - rsTop - 16;
   const step = pw / n, cx = i => lPad + (i + 0.5) * step;
   let lo = Infinity, hi = -Infinity;
   for (const b of bars) {{
@@ -1727,11 +2100,14 @@ function renderSvg(ch) {{
 }}
 
 function movePop(x, y) {{
-  const pw = pop.offsetWidth || 520, ph = pop.offsetHeight || 320;
-  let l = x + 16; if (l + pw > window.innerWidth - 8) l = x - pw - 14;
-  if (l < 6) l = 6;
-  let top = y - ph * 0.35; if (top + ph > window.innerHeight - 6) top = window.innerHeight - ph - 6;
-  if (top < 6) top = 6;
+  const pt = toParentPt(x, y);
+  const vw = pWin.innerWidth || window.innerWidth;
+  const vh = pWin.innerHeight || window.innerHeight;
+  const pw = pop.offsetWidth || 540, ph = pop.offsetHeight || 320;
+  let l = pt.x + 16; if (l + pw > vw - 8) l = pt.x - pw - 16;
+  if (l < 8) l = 8;
+  let top = pt.y - ph * 0.35; if (top + ph > vh - 8) top = vh - ph - 8;
+  if (top < 8) top = 8;
   pop.style.left = l + "px"; pop.style.top = top + "px";
 }}
 
@@ -1743,6 +2119,7 @@ document.querySelectorAll(".sym-cell").forEach(td => {{
     const svg = renderSvg(CHARTS[rid]);
     const mar = (d.marShort && d.marShort.length)
       ? '<div class="pop-tbls">' + renderMar(d.marShort, "MAR-Short") + renderMar(d.marLong, "MAR-Long") + '</div>' : '';
+    pop.dataset.owner = OWNER_ID;
     pop.innerHTML =
       '<div class="pop-hdr">' +
         '<div><span class="pop-title">'+esc(d.name)+'</span> &nbsp;<span class="pop-sub">'+esc(d.grade)+' · '+d.score+' · '+esc(d.setup)+' · '+esc(d.ribbon)+'</span></div>' +
@@ -1753,29 +2130,9 @@ document.querySelectorAll(".sym-cell").forEach(td => {{
     pop.style.display = "block"; movePop(e.clientX, e.clientY);
   }});
   td.addEventListener("mousemove", e => movePop(e.clientX, e.clientY));
-  td.addEventListener("mouseleave", () => pop.style.display = "none");
-  td.addEventListener("contextmenu", e => {{
-    e.preventDefault();
-    const sym = td.dataset.tv || "";
-    const url = "https://in.tradingview.com/chart/?symbol=" + encodeURIComponent(sym) + "&interval=" + encodeURIComponent(SCAN_TF);
-    pop.style.display = "none";
-    ctx.innerHTML =
-      '<div class="ctx-hdr">' + esc(sym) + '</div>' +
-      '<a href="' + url + '" target="_blank" rel="noopener">📈 Open Chart on TradingView</a>' +
-      '<button type="button" id="rf-copy-btn">📋 Copy Ticker</button>';
-    const cbtn = document.getElementById("rf-copy-btn");
-    if (cbtn) {{
-      cbtn.addEventListener("click", () => {{
-        if (navigator.clipboard) navigator.clipboard.writeText(sym);
-        ctx.style.display = "none";
-      }});
-    }}
-    ctx.style.display = "block";
-    ctx.style.left = Math.min(e.clientX + 4, window.innerWidth - 195) + "px";
-    ctx.style.top = Math.min(e.clientY + 4, window.innerHeight - 95) + "px";
-  }});
+  td.addEventListener("mouseleave", hideOwnPop);
 }});
-document.addEventListener("click", () => ctx.style.display = "none");
+{_SELECTION_AND_CTX_JS}
 </script></body></html>"""
 
 
@@ -1802,6 +2159,33 @@ def _build_hawkeye_table_html(
     pop_data: Dict[str, Any] = {}
     chart_data: Dict[str, Any] = {}
     body_rows: List[str] = []
+
+    cf = cfg.get("cols", {})
+    show_tv = bool(cf.get("tv_scrip", True))
+    show_tp = bool(cf.get("tp_scrip", True))
+    show_brk = bool(cf.get("broker_scrip", False))
+    n_sc = int(show_tv) + int(show_tp) + int(show_brk)
+
+    def _sc_tds(rec: Dict[str, Any]) -> str:
+        parts: List[str] = []
+        if show_tv:
+            tv_v = str(rec.get("Tradingview Scrip", "") or "")
+            parts.append(f'<td class="tv-cell" data-tv="{html_lib.escape(tv_v.rstrip(",").strip())}" title="Right-click for TradingView chart / copy">{html_lib.escape(tv_v) or "—"}</td>')
+        if show_tp:
+            parts.append(f'<td class="scrip-cell">{html_lib.escape(str(rec.get("Trade Point Scrip", "") or "")) or "—"}</td>')
+        if show_brk:
+            parts.append(f'<td class="scrip-cell">{html_lib.escape(str(rec.get("Broker Scrip", "") or "")) or "—"}</td>')
+        return "".join(parts)
+
+    def _sc_ths() -> str:
+        parts: List[str] = []
+        if show_tv:
+            parts.append("<th>TV Scrip</th>")
+        if show_tp:
+            parts.append("<th>TP Scrip</th>")
+        if show_brk:
+            parts.append("<th>Broker Scrip</th>")
+        return "".join(parts)
 
     def _sc_badge(rec: Dict[str, Any]) -> str:
         sc = int(rec.get("Score", 0) or 0)
@@ -1898,15 +2282,18 @@ def _build_hawkeye_table_html(
             f'{_su_cell(ce, "ce", rid)}'
             f'<td class="he-leg" data-rid="{rid}" data-leg="ce">{_sc_badge(ce)}</td>'
             f'{_pct_cell(ce, "ce", rid)}'
+            f'{_sc_tds(ce)}'
             f'<td class="he-leg" data-rid="{rid}" data-leg="sp" style="text-align:center;">{_mini_ribbon_svg(sp.get("mar_short", []), sp.get("mar_long", []))}</td>'
             f'{_su_cell(sp, "sp", rid)}'
             f'<td class="he-leg" data-rid="{rid}" data-leg="sp">{_sc_badge(sp)}</td>'
             f'<td class="he-leg" data-rid="{rid}" data-leg="sp" style="background:{rb_bg};color:{rb_tx};font-weight:700;">{html_lib.escape(sp_rb)}</td>'
             f'{_pct_cell(sp, "sp", rid)}'
             f'{rs_td}'
+            f'{_sc_tds(sp)}'
             f'{_su_cell(pe, "pe", rid)}'
             f'<td class="he-leg" data-rid="{rid}" data-leg="pe">{_sc_badge(pe)}</td>'
             f'{_pct_cell(pe, "pe", rid)}'
+            f'{_sc_tds(pe)}'
             f'</tr>'
         )
 
@@ -1922,11 +2309,24 @@ table.he thead th {{
   background: {t['tbl_head']}; color: {t['tbl_head_txt']};
   padding: 6px 6px; text-align: left; font-weight: 700; font-size: 10.2px;
   text-transform: uppercase; white-space: nowrap; border-bottom: 1px solid {t['border']};
+  cursor: pointer; user-select: none; -webkit-user-select: none;
 }}
-table.he tbody td {{ padding: 5.5px 6px; border-bottom: 1px solid {t['border']}; white-space: nowrap; font-variant-numeric: tabular-nums; }}
+table.he tbody td {{
+  padding: 5.5px 6px; border-bottom: 1px solid {t['border']}; white-space: nowrap;
+  font-variant-numeric: tabular-nums; user-select: none; -webkit-user-select: none; cursor: default;
+}}
+table.he tbody td.cell-sel {{
+  box-shadow: inset 0 0 0 9999px rgba(37, 99, 235, 0.14) !important;
+}}
+table.he tbody td.cell-anchor {{
+  outline: 2px solid #2563eb;
+  outline-offset: -2px;
+}}
 table.he tbody tr:hover {{ background: {t['row_hover']}; }}
 .sym-name {{ font-weight: 800; color: {t['text']}; }}
 .sym-cell {{ cursor: default; }}
+.tv-cell {{ font-size: 10.6px; color: {t['kpi_blue']}; font-weight: 600; cursor: context-menu; }}
+.scrip-cell {{ font-size: 10.6px; color: {t['muted']}; font-weight: 600; }}
 .he-leg {{ cursor: pointer; }}
 .eye {{ font-size: 10px; opacity: 0.55; }}
 .num {{ text-align: right; }}
@@ -1974,26 +2374,104 @@ table.mar tr.is-m5-dn td {{ background: rgba(100,116,139,0.06); }}
 <div class="wrap"><table class="he"><thead>
 <tr class="grp">
   <th></th>
-  <th colspan="3" style="background:rgba(16,185,129,0.08);color:{t['green_txt']};">📈 ATM CALL (CE)</th>
-  <th colspan="6" style="background:rgba(59,130,246,0.07);color:{t['kpi_blue']};">🎯 SPOT</th>
-  <th colspan="3" style="background:rgba(239,68,68,0.08);color:{t['red_txt']};">📉 ATM PUT (PE)</th>
+  <th colspan="{3 + n_sc}" style="background:rgba(16,185,129,0.08);color:{t['green_txt']};">📈 ATM CALL (CE)</th>
+  <th colspan="{6 + n_sc}" style="background:rgba(59,130,246,0.07);color:{t['kpi_blue']};">🎯 SPOT</th>
+  <th colspan="{3 + n_sc}" style="background:rgba(239,68,68,0.08);color:{t['red_txt']};">📉 ATM PUT (PE)</th>
 </tr>
 <tr>
   <th>Symbol</th>
-  <th>Setup</th><th>Score</th><th>%</th>
-  <th>Visual</th><th>Setup</th><th>Score</th><th>Ribbon</th><th>%</th><th>RS50%</th>
-  <th>Setup</th><th>Score</th><th>%</th>
+  <th>Setup</th><th>Score</th><th>%</th>{_sc_ths()}
+  <th>Visual</th><th>Setup</th><th>Score</th><th>Ribbon</th><th>%</th><th>RS50%</th>{_sc_ths()}
+  <th>Setup</th><th>Score</th><th>%</th>{_sc_ths()}
 </tr>
 </thead><tbody>{"".join(body_rows)}</tbody></table></div>
-<div id="he-pop"></div>
-<div id="he-ctx"></div>
 <script>
+const OWNER_ID = "hawkeye";
 const DATA = {json.dumps(pop_data)};
 const CHARTS = {json.dumps(chart_data)};
 const SCAN_TF = {json.dumps(str(cfg['scan_tf']))};
 const T = {{ bg: {json.dumps(t['chart_bg'])}, grid: {json.dumps(t['chart_grid'])}, axis: {json.dumps(t['chart_axis'])} }};
-const pop = document.getElementById("he-pop");
-const ctx = document.getElementById("he-ctx");
+const PORTAL_CSS = `
+#rf-global-pop, #rf-global-pop * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+#rf-global-pop {{
+  display: none; position: fixed; z-index: 2147483000; pointer-events: none;
+  background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 12px;
+  box-shadow: 0 22px 48px rgba(15,23,42,0.28); padding: 11px; color: {t['text']};
+  max-width: min(97vw, 1180px); max-height: 94vh; overflow: auto; line-height: 1.35;
+}}
+#rf-global-pop .pop-hdr {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 6px; margin-bottom: 7px; border-bottom: 1px solid {t['border']}; }}
+#rf-global-pop .pop-title {{ font-weight: 800; font-size: 13.5px; color: {t['text']}; }}
+#rf-global-pop .pop-sub {{ font-size: 11.2px; color: {t['muted']}; font-weight: 600; }}
+#rf-global-pop .pop-body {{ display: flex; gap: 10px; align-items: flex-start; }}
+#rf-global-pop .pop-tbls {{ display: flex; gap: 7px; flex-shrink: 0; }}
+#rf-global-pop table.mar {{ border-collapse: separate; border-spacing: 0; font-size: 10.4px; border: 1px solid {t['border']}; border-radius: 8px; overflow: hidden; min-width: 118px; width: auto; margin: 0; }}
+#rf-global-pop table.mar th {{ background: {t['tbl_head']}; color: {t['tbl_head_txt']}; padding: 4px 7px; font-weight: 800; white-space: nowrap; text-align: left; font-size: 10px; border: none; border-bottom: 1px solid {t['border']}; }}
+#rf-global-pop table.mar td {{ padding: 3.5px 6px; border: none; border-bottom: 1px solid {t['border']}; white-space: nowrap; font-variant-numeric: tabular-nums; line-height: 1.25; background: transparent; }}
+#rf-global-pop table.mar tbody tr:last-child td {{ border-bottom: none; }}
+#rf-global-pop table.mar tr.is-ltp td {{ background: rgba(37,99,235,0.08); color: #1d4ed8; font-weight: 800; }}
+#rf-global-pop table.mar tr.is-brk td {{ background: rgba(245,158,11,0.08); }}
+#rf-global-pop table.mar tr.is-m5 td {{ background: rgba(16,185,129,0.07); }}
+#rf-global-pop table.mar tr.is-m5-dn td {{ background: rgba(100,116,139,0.06); }}
+#rf-global-pop .mar-bar-wrap {{ width: 32px; height: 5px; border-radius: 999px; background: rgba(148,163,184,0.22); overflow: hidden; display: inline-block; vertical-align: middle; margin: 0 3px; }}
+#rf-global-pop .mar-bar {{ height: 100%; border-radius: 999px; }}
+#rf-global-pop .mar-tag {{ font-size: 9px; font-weight: 800; padding: 1px 4px; border-radius: 999px; margin-left: 3px; vertical-align: middle; }}
+#rf-global-pop .mar-lbl {{ text-align: left; font-weight: 700; color: {t['text']}; }}
+#rf-global-pop .mar-val {{ text-align: right; font-weight: 700; }}
+#rf-global-pop .pop-foot {{ font-size: 10.8px; color: {t['muted']}; margin-top: 6px; }}
+#rf-global-pop .tri-grid {{ display: flex; gap: 8px; align-items: flex-start; }}
+#rf-global-pop .leg-card {{ border: 1px solid {t['border']}; border-radius: 9px; padding: 6px; background: {t['chart_bg']}; }}
+#rf-global-pop .leg-hdr {{ display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; font-size: 11px; }}
+#rf-global-pop .leg-title {{ font-weight: 800; color: {t['text']}; }}
+#rf-global-pop .leg-sub {{ font-size: 10px; color: {t['muted']}; font-weight: 600; }}
+#rf-global-ctx, #rf-global-ctx * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+#rf-global-ctx {{
+  display: none; position: fixed; z-index: 2147483001;
+  background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 8px;
+  box-shadow: 0 12px 28px rgba(15,23,42,0.26); padding: 4px; min-width: 190px;
+}}
+#rf-global-ctx a, #rf-global-ctx button {{
+  display: block; width: 100%; text-align: left; background: transparent; border: none;
+  padding: 7px 10px; font-size: 12px; font-weight: 600; color: {t['text']}; text-decoration: none; cursor: pointer; border-radius: 6px;
+}}
+#rf-global-ctx a:hover, #rf-global-ctx button:hover {{ background: {t['row_hover']}; }}
+#rf-global-ctx .ctx-hdr {{ font-size: 10.5px; font-weight: 700; color: {t['muted']}; padding: 5px 10px 3px; border-bottom: 1px solid {t['border']}; margin-bottom: 2px; }}
+#rf-global-toast {{
+  position: fixed; bottom: 16px; right: 18px; z-index: 2147483002; display: none;
+  background: #1d4ed8; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 11.5px; font-weight: 700; padding: 6px 12px; border-radius: 7px;
+  box-shadow: 0 6px 18px rgba(15,23,42,0.24); pointer-events: none;
+}}
+`;
+const pWin = (() => {{
+  try {{
+    if (window.parent && window.parent !== window && window.parent.document && window.parent.document.body) return window.parent;
+  }} catch (err) {{}}
+  return window;
+}})();
+const pDoc = pWin.document;
+let pStyle = pDoc.getElementById("rf-global-portal-css");
+if (!pStyle) {{ pStyle = pDoc.createElement("style"); pStyle.id = "rf-global-portal-css"; pDoc.head.appendChild(pStyle); }}
+pStyle.textContent = PORTAL_CSS;
+let pop = pDoc.getElementById("rf-global-pop");
+if (!pop) {{ pop = pDoc.createElement("div"); pop.id = "rf-global-pop"; pDoc.body.appendChild(pop); }}
+let ctx = pDoc.getElementById("rf-global-ctx");
+if (!ctx) {{ ctx = pDoc.createElement("div"); ctx.id = "rf-global-ctx"; pDoc.body.appendChild(ctx); }}
+if (!pWin.__rfCtxDismissBound) {{
+  pWin.__rfCtxDismissBound = true;
+  pDoc.addEventListener("click", ev => {{ if (!ctx.contains(ev.target)) ctx.style.display = "none"; }});
+  pDoc.addEventListener("scroll", () => {{ if (pop.dataset.owner) pop.style.display = "none"; }}, true);
+}}
+function toParentPt(x, y) {{
+  if (pWin === window) return {{ x, y }};
+  try {{
+    const fe = window.frameElement;
+    if (fe) {{ const r = fe.getBoundingClientRect(); return {{ x: r.left + x, y: r.top + y }}; }}
+  }} catch (err) {{}}
+  return {{ x, y }};
+}}
+function hideOwnPop() {{
+  if (pop.dataset.owner === OWNER_ID) pop.style.display = "none";
+}}
 function esc(s) {{ return String(s ?? "").replace(/[&<>"']/g, m => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m])); }}
 
 function renderMar(rows, title) {{
@@ -2109,10 +2587,13 @@ function renderSvg(ch, W, H) {{
 }}
 
 function movePop(x, y) {{
-  const pw = pop.offsetWidth || 600, ph = pop.offsetHeight || 280;
-  let l = x + 14; if (l + pw > window.innerWidth - 6) l = Math.max(6, window.innerWidth - pw - 6);
-  let top = y - ph * 0.4; if (top + ph > window.innerHeight - 6) top = window.innerHeight - ph - 6;
-  if (top < 6) top = 6;
+  const pt = toParentPt(x, y);
+  const vw = pWin.innerWidth || window.innerWidth;
+  const vh = pWin.innerHeight || window.innerHeight;
+  const pw = pop.offsetWidth || 620, ph = pop.offsetHeight || 290;
+  let l = pt.x + 14; if (l + pw > vw - 8) l = Math.max(8, vw - pw - 8);
+  let top = pt.y - ph * 0.4; if (top + ph > vh - 8) top = vh - ph - 8;
+  if (top < 8) top = 8;
   pop.style.left = l + "px"; pop.style.top = top + "px";
 }}
 
@@ -2129,31 +2610,18 @@ document.querySelectorAll(".he-all").forEach(td => {{
   td.addEventListener("mouseenter", e => {{
     const d = DATA[rid], ch = CHARTS[rid] || {{}};
     if (!d) return;
-    const availW = Math.max(230, Math.min(315, Math.floor((window.innerWidth - 64) / 3)));
+    const vw = pWin.innerWidth || window.innerWidth;
+    const availW = Math.max(170, Math.min(340, Math.floor((vw - 92) / 3)));
+    pop.dataset.owner = OWNER_ID;
     pop.innerHTML = '<div class="tri-grid">' +
-      legCardHtml(d.ce, ch.ce, availW, 225, "#10b981") +
-      legCardHtml(d.sp, ch.sp, availW, 225, "#2563eb") +
-      legCardHtml(d.pe, ch.pe, availW, 225, "#ef4444") +
+      legCardHtml(d.ce, ch.ce, availW, 235, "#10b981") +
+      legCardHtml(d.sp, ch.sp, availW, 235, "#2563eb") +
+      legCardHtml(d.pe, ch.pe, availW, 235, "#ef4444") +
     '</div>';
     pop.style.display = "block"; movePop(e.clientX, e.clientY);
   }});
   td.addEventListener("mousemove", e => movePop(e.clientX, e.clientY));
-  td.addEventListener("mouseleave", () => pop.style.display = "none");
-  td.addEventListener("contextmenu", e => {{
-    e.preventDefault();
-    const sym = td.dataset.tv || "";
-    const url = "https://in.tradingview.com/chart/?symbol=" + encodeURIComponent(sym) + "&interval=" + encodeURIComponent(SCAN_TF);
-    pop.style.display = "none";
-    ctx.innerHTML =
-      '<div class="ctx-hdr">' + esc(sym) + '</div>' +
-      '<a href="' + url + '" target="_blank" rel="noopener">📈 Open Chart on TradingView</a>' +
-      '<button type="button" id="he-copy-btn">📋 Copy Ticker</button>';
-    const cb = document.getElementById("he-copy-btn");
-    if (cb) cb.addEventListener("click", () => {{ if (navigator.clipboard) navigator.clipboard.writeText(sym); ctx.style.display = "none"; }});
-    ctx.style.display = "block";
-    ctx.style.left = Math.min(e.clientX + 4, window.innerWidth - 195) + "px";
-    ctx.style.top = Math.min(e.clientY + 4, window.innerHeight - 95) + "px";
-  }});
+  td.addEventListener("mouseleave", hideOwnPop);
 }});
 
 document.querySelectorAll(".he-leg").forEach(td => {{
@@ -2163,14 +2631,16 @@ document.querySelectorAll(".he-leg").forEach(td => {{
     if (!d || !d[leg]) return;
     const info = d[leg], accent = leg==="ce"?"#10b981":(leg==="pe"?"#ef4444":"#2563eb");
     const mar = (info.marShort && info.marShort.length) ? '<div class="pop-tbls">' + renderMar(info.marShort, "MAR-Short") + renderMar(info.marLong, "MAR-Long") + '</div>' : '';
-    pop.innerHTML = '<div class="tri-grid">' + legCardHtml(info, ch[leg], 420, 250, accent) + mar + '</div>' +
+    const legW = (pWin.innerWidth || window.innerWidth) < 800 ? Math.max(230, (pWin.innerWidth || 720) - 330) : 420;
+    pop.dataset.owner = OWNER_ID;
+    pop.innerHTML = '<div class="tri-grid">' + legCardHtml(info, ch[leg], legW, 250, accent) + mar + '</div>' +
       (info.reasons ? '<div class="leg-sub" style="margin-top:5px;">⚡ ' + esc(info.reasons) + '</div>' : '');
     pop.style.display = "block"; movePop(e.clientX, e.clientY);
   }});
   td.addEventListener("mousemove", e => movePop(e.clientX, e.clientY));
-  td.addEventListener("mouseleave", () => pop.style.display = "none");
+  td.addEventListener("mouseleave", hideOwnPop);
 }});
-document.addEventListener("click", () => ctx.style.display = "none");
+{_SELECTION_AND_CTX_JS}
 </script></body></html>"""
 
 
@@ -2351,12 +2821,14 @@ def _render_right_filter_sidebar() -> Dict[str, Any]:
         st.session_state["rf_filters"] = dict(DEFAULT_FILTERS)
     sf = st.session_state["rf_filters"]
     # Apply new defaults once to any existing open browser session
-    if not st.session_state.get("_rf_defaults_v3"):
+    if not st.session_state.get("_rf_defaults_v4"):
         sf["filter_ltp_on"] = True
         sf["filter_ltp_val"] = 1500.0
+        sf["min_strike"] = 1000.0
+        sf["max_lot"] = 300.0
         sf["use_stock_group"] = False
         sf["ma_type"] = "SMMA (RMA)"
-        st.session_state["_rf_defaults_v3"] = True
+        st.session_state["_rf_defaults_v4"] = True
 
     # Hidden checkbox powering CSS slide collapse (zero Python rerun!)
     st.html(
@@ -2372,7 +2844,7 @@ def _render_right_filter_sidebar() -> Dict[str, Any]:
         h2.markdown('<div style="font-size:1.0rem;font-weight:800;white-space:nowrap;">🎛️ Scanner Filters</div>', unsafe_allow_html=True)
         if h3.button("↺", key="rf_reset_btn", help="Reset all filters", use_container_width=True):
             st.session_state["rf_filters"] = dict(DEFAULT_FILTERS)
-            st.session_state["_rf_defaults_v3"] = True
+            st.session_state["_rf_defaults_v4"] = True
             for k in list(st.session_state.keys()):
                 if k.startswith("rfw_") or k.startswith("rfwc_"):
                     st.session_state.pop(k, None)
@@ -2415,7 +2887,11 @@ def _render_right_filter_sidebar() -> Dict[str, Any]:
 
         l1, l2 = st.columns([1.15, 1.0], vertical_alignment="center", gap="small")
         filter_ltp_on = l1.checkbox("LTP ≥ ₹", value=bool(sf["filter_ltp_on"]), key="rfw_ltp_on_v2")
-        filter_ltp_val = l2.number_input("Min LTP", value=float(sf["filter_ltp_val"]), step=50.0, format="%.0f", label_visibility="collapsed", key="rfw_ltp_val_v2")
+        filter_ltp_val = l2.number_input("Min LTP", min_value=0.0, value=float(sf["filter_ltp_val"]), step=50.0, format="%.0f", label_visibility="collapsed", key="rfw_ltp_val_v2")
+
+        sk1, sk2 = st.columns(2, gap="small")
+        min_strike = sk1.number_input("Min Strike", min_value=0.0, value=float(sf.get("min_strike", 1000.0)), step=100.0, format="%.0f", help="F&O filter for Options, HawkEye & Inspector (0 = Off).", key="rfw_min_strike")
+        max_lot = sk2.number_input("Max Lot", min_value=0.0, value=float(sf.get("max_lot", 300.0)), step=25.0, format="%.0f", help="F&O filter for Options, HawkEye & Inspector (0 = Off).", key="rfw_max_lot")
 
         # Collapsible 1: Trade-Capture
         tc_active = sum([sf.get("setup_filter", "All") != "All", sf.get("bias_filter", "All") != "All", sf.get("rs_filter", "All") != "All", int(sf.get("min_score", 0)) > 0])
@@ -2468,10 +2944,15 @@ def _render_right_filter_sidebar() -> Dict[str, Any]:
         # Collapsible 3: Display & Columns
         old_c = sf["cols"]
         old_c.pop("jstt", None)
-        _active_col_keys = ("score", "setup", "ribbon", "breaks", "squeeze", "rib_time", "meter", "sm", "bo", "rs", "ext")
-        col_count = sum(1 for k in _active_col_keys if old_c.get(k, True))
-        with st.expander(f"📋 Columns & Display ({col_count}/11)", expanded=False):
+        _active_col_keys = ("score", "setup", "ribbon", "breaks", "squeeze", "rib_time", "meter", "sm", "bo", "rs", "ext", "tv_scrip", "tp_scrip", "broker_scrip")
+        col_count = sum(1 for k in _active_col_keys if old_c.get(k, k != "broker_scrip"))
+        with st.expander(f"📋 Columns & Display ({col_count}/14)", expanded=False):
             show_idx_tb = st.checkbox("Show Sector Indices Table", value=bool(sf["show_idx_tb"]), key="rfw_idx")
+            st.caption("Scrip Columns", help="TV: Tradingview Scrip · TP: Trade Point Scrip · Broker: Broker Scrip")
+            sc_c = st.columns(3, gap="small")
+            tv_scrip = sc_c[0].checkbox("TV", value=old_c.get("tv_scrip", True), key="rfwc_tv")
+            tp_scrip = sc_c[1].checkbox("TP", value=old_c.get("tp_scrip", True), key="rfwc_tp")
+            broker_scrip = sc_c[2].checkbox("Broker", value=old_c.get("broker_scrip", False), key="rfwc_brk_sc")
             st.markdown("---")
             cc = st.columns(2, gap="small")
             cols = {
@@ -2486,6 +2967,9 @@ def _render_right_filter_sidebar() -> Dict[str, Any]:
                 "bo": cc[0].checkbox("BO Time", value=old_c.get("bo", True), key="rfwc_bo"),
                 "rs": cc[1].checkbox("RS50%", value=old_c.get("rs", True), key="rfwc_rs"),
                 "ext": cc[0].checkbox("Ext ATR", value=old_c.get("ext", True), key="rfwc_ext"),
+                "tv_scrip": tv_scrip,
+                "tp_scrip": tp_scrip,
+                "broker_scrip": broker_scrip,
             }
 
     cfg = {
@@ -2495,6 +2979,7 @@ def _render_right_filter_sidebar() -> Dict[str, Any]:
         "min_score": int(min_score), "bo_period": bo_period, "bo_candle_size": float(bo_candle_size),
         "sm_back_days": int(sm_back_days),
         "filter_ltp_on": bool(filter_ltp_on), "filter_ltp_val": float(filter_ltp_val),
+        "min_strike": float(min_strike), "max_lot": float(max_lot),
         "show_meter_band": bool(show_meter_band), "meter_lower": float(meter_lower), "meter_upper": float(meter_upper),
         "filter_extremes": bool(filter_extremes), "sm_ext_high": float(sm_ext_high), "sm_ext_low": float(sm_ext_low),
         "show_time_hl": bool(show_time_hl), "time_hl_lower": int(time_hl_lower), "time_hl_upper": int(time_hl_upper),
@@ -2566,6 +3051,12 @@ def main() -> None:
     # Compact Active Filter Chips
     scope_label = cfg["group_sel"] if cfg["use_stock_group"] else "All Spot (F&O)"
     chips = [f"Scope: {scope_label}", f"Sort: {cfg['sort_by']}", f"BO: {cfg['bo_period']} ({cfg['bo_candle_size']}%)"]
+    if cfg["filter_ltp_on"]:
+        chips.append(f"LTP ≥ ₹{cfg['filter_ltp_val']:.0f}")
+    if cfg.get("min_strike", 0) > 0:
+        chips.append(f"Min Strike: {cfg['min_strike']:.0f}")
+    if cfg.get("max_lot", 0) > 0:
+        chips.append(f"Max Lot: {cfg['max_lot']:.0f}")
     if cfg["setup_filter"] != "All":
         chips.append(f"Setup: {cfg['setup_filter']}")
     if cfg["bias_filter"] != "All":
@@ -2668,17 +3159,17 @@ def main() -> None:
 
             df_spot = _apply_filters(df_spot_raw, cfg, quick_chip=quick_chip)
 
-            # 5-Card KPI Strip
-            if not df_spot_raw.empty:
-                n_aplus = int((df_spot_raw["Grade"] == "A+").sum())
-                n_a = int((df_spot_raw["Grade"] == "A").sum())
-                n_sqz = int(df_spot_raw["is_squeeze"].sum()) if "is_squeeze" in df_spot_raw.columns else 0
-                n_exp = int(df_spot_raw["is_expanding"].sum()) if "is_expanding" in df_spot_raw.columns else 0
-                n_bfan = int(df_spot_raw["Ribbon"].astype(str).str.contains("BULL", na=False).sum())
-                n_sfan = int(df_spot_raw["Ribbon"].astype(str).str.contains("BEAR", na=False).sum())
-                n_rs = int(df_spot_raw["rs_bull"].sum()) if "rs_bull" in df_spot_raw.columns else 0
-                top_row = df_spot_raw.sort_values("Score", ascending=False).iloc[0]
-                n_tot = max(1, len(df_spot_raw))
+            # 5-Card KPI Strip (reflects active filters incl. LTP ≥ ₹!)
+            if not df_spot.empty:
+                n_aplus = int((df_spot["Grade"] == "A+").sum())
+                n_a = int((df_spot["Grade"] == "A").sum())
+                n_sqz = int(df_spot["is_squeeze"].sum()) if "is_squeeze" in df_spot.columns else 0
+                n_exp = int(df_spot["is_expanding"].sum()) if "is_expanding" in df_spot.columns else 0
+                n_bfan = int(df_spot["Ribbon"].astype(str).str.contains("BULL", na=False).sum())
+                n_sfan = int(df_spot["Ribbon"].astype(str).str.contains("BEAR", na=False).sum())
+                n_rs = int(df_spot["rs_bull"].sum()) if "rs_bull" in df_spot.columns else 0
+                top_row = df_spot.sort_values("Score", ascending=False).iloc[0]
+                n_tot = max(1, len(df_spot))
                 b_pct = n_bfan / n_tot * 100.0
                 s_pct = n_sfan / n_tot * 100.0
                 m_pct = max(0.0, 100.0 - b_pct - s_pct)
@@ -2698,11 +3189,11 @@ def main() -> None:
                         <div class="rf-kpi-card">
                             <div class="rf-kpi-label">Bull / Bear Fan</div>
                             <div class="rf-kpi-value"><span style="color:{t['kpi_green']};">{n_bfan}</span> / <span style="color:{t['kpi_red']};">{n_sfan}</span></div>
-                            <div class="rf-kpi-sub">Guppy stack alignment</div>
+                            <div class="rf-kpi-sub">MA stack alignment</div>
                         </div>
                         <div class="rf-kpi-card">
                             <div class="rf-kpi-label">RS &gt; SMA50</div>
-                            <div class="rf-kpi-value">{n_rs} <span style="font-size:0.85rem;color:{t['muted']};">/ {len(df_spot_raw)}</span></div>
+                            <div class="rf-kpi-value">{n_rs} <span style="font-size:0.85rem;color:{t['muted']};">/ {len(df_spot)}</span></div>
                             <div class="rf-kpi-sub">Outperforming NIFTY</div>
                         </div>
                         <div class="rf-kpi-card">
@@ -2735,7 +3226,7 @@ def main() -> None:
                 f'<span class="rf-count">{len(df_spot)} rows</span></div>',
                 unsafe_allow_html=True,
             )
-            csv_cols = [c for c in ["Symbol", "LTP", "% CHG", "Score", "Grade", "Setup", "Ribbon", "S-Brk", "L-Brk", "Squeeze", "Ribbon Time", "Meter Line", "SM Time", "BO Time", "RS vs 50%", "Ext ATR", "Reasons"] if c in df_spot.columns]
+            csv_cols = [c for c in ["Symbol", "LTP", "% CHG", "Score", "Grade", "Setup", "Ribbon", "S-Brk", "L-Brk", "Squeeze", "Ribbon Time", "Meter Line", "SM Time", "BO Time", "RS vs 50%", "Ext ATR", "Tradingview Scrip", "Trade Point Scrip", "Broker Scrip", "Reasons"] if c in df_spot.columns]
             if not df_spot.empty:
                 hdr_r.download_button(
                     "📥 CSV",
@@ -2777,27 +3268,16 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
         else:
-            oc = st.columns([1.2, 1.0, 0.9, 0.9], vertical_alignment="bottom")
+            oc = st.columns([1.2, 1.0], vertical_alignment="bottom")
             exp_idx = 0 if oc[0].selectbox("Expiry", ["Near Month", "Next Month"], index=0, key="opt_exp") == "Near Month" else 1
             opt_layout = oc[1].selectbox("Layout", ["Split", "CE Only", "PE Only"], index=0, key="opt_layout_v2")
-            min_strike = oc[2].text_input("Min Strike", value="1000", key="opt_min_strk_v2")
-            max_lot = oc[3].text_input("Max Lot", value="300", key="opt_max_lot_v2")
 
             df_fo_atm, target_exp, _ = process_fo_bhavcopy(FILES["FO_Bhavcopy"], fo_df, target_expiry_index=exp_idx, bo_mode=cfg["bo_period"])
             if df_fo_atm is not None and not df_fo_atm.empty:
                 scoped = df_fo_atm.copy()
                 if cfg["use_stock_group"] and cfg["group_sel"] != "All Groups":
                     scoped = scoped[scoped["Symbol"].isin(set(_get_group_symbols(cfg["group_sel"])))]
-                if min_strike.strip():
-                    try:
-                        scoped = scoped[scoped["StrikePrice"] >= float(min_strike)]
-                    except ValueError:
-                        pass
-                if max_lot.strip():
-                    try:
-                        scoped = scoped[scoped["Lot Size"] <= float(max_lot)]
-                    except ValueError:
-                        pass
+                scoped = _filter_fo_by_strike_lot(scoped, cfg)
 
                 df_opt_raw = _run_fo_scan(scoped, cfg, provider, access_token, ws_creds, df_bench, fetch_live=load_live, auto_fetch=True)
                 df_opt = _apply_filters(df_opt_raw, cfg, is_option=True)
@@ -2806,7 +3286,10 @@ def main() -> None:
                 elif opt_layout == "PE Only":
                     df_opt = df_opt[df_opt["OptionType"] == "PE"]
 
-                st.caption(f"Expiry: **{target_exp.strftime('%d-%b-%Y') if target_exp else '—'}** · Contracts: **{len(df_opt)}**")
+                st.caption(
+                    f"Expiry: **{target_exp.strftime('%d-%b-%Y') if target_exp else '—'}** · Contracts: **{len(df_opt)}**"
+                    f" · Min Strike: **{cfg['min_strike']:.0f}** · Max Lot: **{cfg['max_lot']:.0f}** *(change in Scanner Filters)*"
+                )
                 if opt_layout == "Split":
                     c_ce, c_pe = st.columns(2)
                     with c_ce:
@@ -2831,16 +3314,18 @@ def main() -> None:
             df_fo_he, _, _ = process_fo_bhavcopy(FILES["FO_Bhavcopy"], fo_df, target_expiry_index=0, bo_mode=cfg["bo_period"])
             if df_fo_he is not None and not df_fo_he.empty:
                 g_syms = set(_get_group_symbols(cfg["group_sel"])) if (cfg["use_stock_group"] and cfg["group_sel"] != "All Groups") else set(df_fo_he["Symbol"].unique())
-                sc_fo = df_fo_he[df_fo_he["Symbol"].isin(g_syms)]
+                sc_fo = _filter_fo_by_strike_lot(df_fo_he[df_fo_he["Symbol"].isin(g_syms)], cfg)
                 df_fo_r = _run_fo_scan(sc_fo, cfg, provider, access_token, ws_creds, df_bench, fetch_live=load_live, auto_fetch=True)
                 sp_insts = resolve_stock_instruments(sorted(sc_fo["Symbol"].unique().tolist()), eq_df, idx_df)
                 df_sp_r = _run_spot_or_index_scan(sp_insts, cfg, provider, access_token, ws_creds, cm_ohlc, df_bench, cache_label="stocks", fetch_live=load_live)
+                df_sp_filt = _apply_filters(df_sp_r, cfg) if not df_sp_r.empty else df_sp_r
+                he_syms = sorted(df_sp_filt["Symbol"].unique().tolist()) if not df_sp_filt.empty else []
                 ce_m = {r["Symbol"]: r for r in df_fo_r.to_dict("records") if r.get("OptionType") == "CE"} if not df_fo_r.empty else {}
                 pe_m = {r["Symbol"]: r for r in df_fo_r.to_dict("records") if r.get("OptionType") == "PE"} if not df_fo_r.empty else {}
-                sp_m = {r["Symbol"]: r for r in df_sp_r.to_dict("records")} if not df_sp_r.empty else {}
+                sp_m = {r["Symbol"]: r for r in df_sp_filt.to_dict("records")} if not df_sp_filt.empty else {}
                 he_items = [
                     {"sym": s, "ce": ce_m.get(s, {}), "sp": sp_m.get(s, {}), "pe": pe_m.get(s, {})}
-                    for s in sorted(sc_fo["Symbol"].unique().tolist())
+                    for s in he_syms
                 ]
                 he_items.sort(key=lambda x: (-int(x["sp"].get("Score", 0) or 0), x["sym"]))
                 fo_c_map = st.session_state.get("_fo_candles", {})
@@ -2864,97 +3349,107 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
         else:
-            syms = sorted(df_spot_raw["Symbol"].unique().tolist())
-            p1, p2 = st.columns([1.4, 3.6], vertical_alignment="center")
-            pick = p1.selectbox("Inspect Symbol", syms, key="insp_sym")
-            row = df_spot_raw[df_spot_raw["Symbol"] == pick].iloc[0].to_dict()
-            p2.markdown(
-                f'<div style="padding-top:14px;font-size:0.86rem;color:{t["muted"]};">⚡ <b>Confluence Signals:</b> {html_lib.escape(str(row.get("Reasons") or "No active flags"))}</div>',
-                unsafe_allow_html=True,
-            )
+            df_insp = _apply_filters(df_spot_raw, cfg)
+            if not demo_mode and os.path.exists(FILES["FO_Bhavcopy"]) and not fo_df.empty and (cfg.get("min_strike", 0) > 0 or cfg.get("max_lot", 0) > 0):
+                df_fo_insp, _, _ = process_fo_bhavcopy(FILES["FO_Bhavcopy"], fo_df, target_expiry_index=0, bo_mode=cfg["bo_period"])
+                if df_fo_insp is not None and not df_fo_insp.empty:
+                    df_fo_insp_f = _filter_fo_by_strike_lot(df_fo_insp, cfg)
+                    allowed_insp = set(df_fo_insp_f["Symbol"].unique().tolist())
+                    df_insp = df_insp[df_insp["Symbol"].isin(allowed_insp)]
+            syms = sorted(df_insp["Symbol"].unique().tolist()) if not df_insp.empty else []
+            if not syms:
+                st.info("No symbols match your current Scanner Filters (LTP ≥ ₹, Min Strike, Max Lot, Search, etc.). Adjust filters on the right.")
+            else:
+                p1, p2 = st.columns([1.4, 3.6], vertical_alignment="center")
+                pick = p1.selectbox("Inspect Symbol", syms, key="insp_sym")
+                row = df_insp[df_insp["Symbol"] == pick].iloc[0].to_dict()
+                p2.markdown(
+                    f'<div style="padding-top:14px;font-size:0.86rem;color:{t["muted"]};">⚡ <b>Confluence Signals:</b> {html_lib.escape(str(row.get("Reasons") or "No active flags"))}</div>',
+                    unsafe_allow_html=True,
+                )
 
-            # 5 Metric Cards
-            sqz_txt = f"{row['Squeeze']:.2f}" if pd.notna(row.get("Squeeze")) else "—"
-            rs_txt = f"{row['RS vs 50%']:+.2f}%" if pd.notna(row.get("RS vs 50%")) else "—"
-            st.markdown(
-                f"""
-                <div class="rf-kpi-grid">
-                    <div class="rf-kpi-card"><div class="rf-kpi-label">Score &amp; Grade</div><div class="rf-kpi-value">{row.get('Grade','—')} · {row.get('Score',0)}</div><div class="rf-kpi-sub">LTP ₹{row.get('LTP',0):,.2f} ({row.get('% CHG',0):+.2f}%)</div></div>
-                    <div class="rf-kpi-card"><div class="rf-kpi-label">Setup</div><div class="rf-kpi-value" style="font-size:1.1rem;">{html_lib.escape(str(row.get('Setup','—')))}</div><div class="rf-kpi-sub">Ribbon: {html_lib.escape(str(row.get('Ribbon','—')))}</div></div>
-                    <div class="rf-kpi-card"><div class="rf-kpi-label">Squeeze (ATR)</div><div class="rf-kpi-value">{sqz_txt}</div><div class="rf-kpi-sub">S/L Brk: {row.get('S-Brk','—')}/{row.get('L-Brk','—')} · Ext: {row.get('Ext ATR','—')}</div></div>
-                    <div class="rf-kpi-card"><div class="rf-kpi-label">Strength Meter (SM)</div><div class="rf-kpi-value" style="font-size:1.1rem;">{row.get('Meter Line','—')}</div><div class="rf-kpi-sub">Str {row.get('SM Str','—')} · SM {row.get('SM Time') or '—'}</div></div>
-                    <div class="rf-kpi-card"><div class="rf-kpi-label">RS vs NIFTY(50)</div><div class="rf-kpi-value">{rs_txt}</div><div class="rf-kpi-sub">BO: {row.get('BO High','—')} / {row.get('BO Low','—')}</div></div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+                # 5 Metric Cards
+                sqz_txt = f"{row['Squeeze']:.2f}" if pd.notna(row.get("Squeeze")) else "—"
+                rs_txt = f"{row['RS vs 50%']:+.2f}%" if pd.notna(row.get("RS vs 50%")) else "—"
+                st.markdown(
+                    f"""
+                    <div class="rf-kpi-grid">
+                        <div class="rf-kpi-card"><div class="rf-kpi-label">Score &amp; Grade</div><div class="rf-kpi-value">{row.get('Grade','—')} · {row.get('Score',0)}</div><div class="rf-kpi-sub">LTP ₹{row.get('LTP',0):,.2f} ({row.get('% CHG',0):+.2f}%)</div></div>
+                        <div class="rf-kpi-card"><div class="rf-kpi-label">Setup</div><div class="rf-kpi-value" style="font-size:1.1rem;">{html_lib.escape(str(row.get('Setup','—')))}</div><div class="rf-kpi-sub">Ribbon: {html_lib.escape(str(row.get('Ribbon','—')))}</div></div>
+                        <div class="rf-kpi-card"><div class="rf-kpi-label">Squeeze (ATR)</div><div class="rf-kpi-value">{sqz_txt}</div><div class="rf-kpi-sub">S/L Brk: {row.get('S-Brk','—')}/{row.get('L-Brk','—')} · Ext: {row.get('Ext ATR','—')}</div></div>
+                        <div class="rf-kpi-card"><div class="rf-kpi-label">Strength Meter (SM)</div><div class="rf-kpi-value" style="font-size:1.1rem;">{row.get('Meter Line','—')}</div><div class="rf-kpi-sub">Str {row.get('SM Str','—')} · SM {row.get('SM Time') or '—'}</div></div>
+                        <div class="rf-kpi-card"><div class="rf-kpi-label">RS vs NIFTY(50)</div><div class="rf-kpi-value">{rs_txt}</div><div class="rf-kpi-sub">BO: {row.get('BO High','—')} / {row.get('BO Low','—')}</div></div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
-            col_ch, col_ms, col_ml = st.columns([2.7, 1.0, 1.0])
-            with col_ch:
-                df_c = spot_candle_map.get(pick)
-                b_ts = _ts_to_epoch_ns(df_bench["timestamp"]) if (df_bench is not None and not df_bench.empty) else None
-                b_cl = df_bench["close"].to_numpy(dtype=float) if (df_bench is not None and not df_bench.empty) else None
-                ch_payload = build_hover_chart_data(df_c, b_ts, b_cl, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=68)
-                st.markdown(_build_full_svg_chart(ch_payload, t, width=720, height=400), unsafe_allow_html=True)
+                col_ch, col_ms, col_ml = st.columns([2.7, 1.0, 1.0])
+                with col_ch:
+                    df_c = spot_candle_map.get(pick)
+                    b_ts = _ts_to_epoch_ns(df_bench["timestamp"]) if (df_bench is not None and not df_bench.empty) else None
+                    b_cl = df_bench["close"].to_numpy(dtype=float) if (df_bench is not None and not df_bench.empty) else None
+                    ch_payload = build_hover_chart_data(df_c, b_ts, b_cl, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=68)
+                    st.markdown(_build_full_svg_chart(ch_payload, t, width=720, height=400), unsafe_allow_html=True)
 
-            def _render_pos_html(title: str, items: List[Dict[str, Any]]) -> str:
-                if not items:
-                    return f"<div style='color:{t['muted']};font-size:0.82rem;'>No data</div>"
-                ma_rows = [x for x in items if not x["is_ltp"]]
-                max_abs = max([0.25] + [abs(float(x["pct"])) for x in ma_rows])
-                bull_b = sum(1 for x in ma_rows if x.get("broken"))
-                bear_b = sum(1 for x in ma_rows if x.get("bear_broken"))
-                is_bear = bear_b < bull_b
-                is_clean = bull_b == 0 or bear_b == 0
-                ord_txt = "BULL ▲" if bull_b == 0 else ("BEAR ▼" if bear_b == 0 else "MIX")
-                ord_bg = t["green_bg"] if bull_b == 0 else (t["red_bg"] if bear_b == 0 else t["amber_bg"])
-                ord_tx = t["green_txt"] if bull_b == 0 else (t["red_txt"] if bear_b == 0 else t["amber_txt"])
-                ltp_rank = next((i + 1 for i, x in enumerate(items) if x["is_ltp"]), 1)
-                trs = []
-                for r in items:
-                    if r["is_ltp"]:
+                def _render_pos_html(title: str, items: List[Dict[str, Any]]) -> str:
+                    if not items:
+                        return f"<div style='color:{t['muted']};font-size:0.82rem;'>No data</div>"
+                    ma_rows = [x for x in items if not x["is_ltp"]]
+                    max_abs = max([0.25] + [abs(float(x["pct"])) for x in ma_rows])
+                    bull_b = sum(1 for x in ma_rows if x.get("broken"))
+                    bear_b = sum(1 for x in ma_rows if x.get("bear_broken"))
+                    is_bear = bear_b < bull_b
+                    is_clean = bull_b == 0 or bear_b == 0
+                    ord_txt = "BULL ▲" if bull_b == 0 else ("BEAR ▼" if bear_b == 0 else "MIX")
+                    ord_bg = t["green_bg"] if bull_b == 0 else (t["red_bg"] if bear_b == 0 else t["amber_bg"])
+                    ord_tx = t["green_txt"] if bull_b == 0 else (t["red_txt"] if bear_b == 0 else t["amber_txt"])
+                    ltp_rank = next((i + 1 for i, x in enumerate(items) if x["is_ltp"]), 1)
+                    trs = []
+                    for r in items:
+                        if r["is_ltp"]:
+                            trs.append(
+                                f'<tr style="background:rgba(37,99,235,0.14);color:#1d4ed8;font-weight:800;">'
+                                f'<td style="white-space:nowrap;">LTP <span style="font-size:0.72rem;opacity:0.8;">#{ltp_rank}/{len(items)}</span></td>'
+                                f'<td style="white-space:nowrap;">{r["val"]:,.2f}</td>'
+                                f'<td style="white-space:nowrap;">—</td></tr>'
+                            )
+                            continue
+                        p = float(r["pct"])
+                        is_brk = (not is_clean) and (r.get("bear_broken") if is_bear else r.get("broken"))
+                        bg = t["amber_bg"] if is_brk else ((t["green_bg"] if p >= 0 else "rgba(100,116,139,0.10)") if r["period"] == 5 else "transparent")
+                        bar_c = "#10b981" if p >= 0 else "#ef4444"
+                        bar_w = min(100, int(round(abs(p) / max_abs * 100)))
+                        dot = f' <span style="color:{bar_c};">●</span>' if r["period"] == 5 else (' <span style="color:#d97706;">!</span>' if is_brk else "")
                         trs.append(
-                            f'<tr style="background:rgba(37,99,235,0.14);color:#1d4ed8;font-weight:800;">'
-                            f'<td style="white-space:nowrap;">LTP <span style="font-size:0.72rem;opacity:0.8;">#{ltp_rank}/{len(items)}</span></td>'
+                            f'<tr style="background:{bg};">'
+                            f'<td style="white-space:nowrap;font-weight:700;">{html_lib.escape(r["label"])}{dot}</td>'
                             f'<td style="white-space:nowrap;">{r["val"]:,.2f}</td>'
-                            f'<td style="white-space:nowrap;">—</td></tr>'
+                            f'<td style="white-space:nowrap;color:{bar_c};font-weight:700;">'
+                            f'<span style="display:inline-block;width:30px;height:5px;border-radius:999px;background:rgba(148,163,184,0.22);vertical-align:middle;margin-right:4px;overflow:hidden;">'
+                            f'<span style="display:block;width:{bar_w}%;height:100%;background:{bar_c};border-radius:999px;"></span></span>'
+                            f'{p:+.2f}%</td></tr>'
                         )
-                        continue
-                    p = float(r["pct"])
-                    is_brk = (not is_clean) and (r.get("bear_broken") if is_bear else r.get("broken"))
-                    bg = t["amber_bg"] if is_brk else ((t["green_bg"] if p >= 0 else "rgba(100,116,139,0.10)") if r["period"] == 5 else "transparent")
-                    bar_c = "#10b981" if p >= 0 else "#ef4444"
-                    bar_w = min(100, int(round(abs(p) / max_abs * 100)))
-                    dot = f' <span style="color:{bar_c};">●</span>' if r["period"] == 5 else (' <span style="color:#d97706;">!</span>' if is_brk else "")
-                    trs.append(
-                        f'<tr style="background:{bg};">'
-                        f'<td style="white-space:nowrap;font-weight:700;">{html_lib.escape(r["label"])}{dot}</td>'
-                        f'<td style="white-space:nowrap;">{r["val"]:,.2f}</td>'
-                        f'<td style="white-space:nowrap;color:{bar_c};font-weight:700;">'
-                        f'<span style="display:inline-block;width:30px;height:5px;border-radius:999px;background:rgba(148,163,184,0.22);vertical-align:middle;margin-right:4px;overflow:hidden;">'
-                        f'<span style="display:block;width:{bar_w}%;height:100%;background:{bar_c};border-radius:999px;"></span></span>'
-                        f'{p:+.2f}%</td></tr>'
-                    )
-                badge = f'<span style="float:right;background:{ord_bg};color:{ord_tx};padding:1px 7px;border-radius:999px;font-size:0.70rem;font-weight:800;">{ord_txt}</span>'
-                return f'<table class="rf-pos-tbl"><thead><tr><th colspan="3" style="text-align:left;white-space:nowrap;">{title}{badge}</th></tr><tr><th>MA</th><th>Value</th><th>Dist %</th></tr></thead><tbody>{"".join(trs)}</tbody></table>'
+                    badge = f'<span style="float:right;background:{ord_bg};color:{ord_tx};padding:1px 7px;border-radius:999px;font-size:0.70rem;font-weight:800;">{ord_txt}</span>'
+                    return f'<table class="rf-pos-tbl"><thead><tr><th colspan="3" style="text-align:left;white-space:nowrap;">{title}{badge}</th></tr><tr><th>MA</th><th>Value</th><th>Dist %</th></tr></thead><tbody>{"".join(trs)}</tbody></table>'
 
-            with col_ms:
-                st.markdown(_render_pos_html("MAR-Short (3–15)", row.get("mar_short", [])), unsafe_allow_html=True)
-            with col_ml:
-                st.markdown(_render_pos_html("MAR-Long (30–60)", row.get("mar_long", [])), unsafe_allow_html=True)
+                with col_ms:
+                    st.markdown(_render_pos_html("MAR-Short (3–15)", row.get("mar_short", [])), unsafe_allow_html=True)
+                with col_ml:
+                    st.markdown(_render_pos_html("MAR-Long (30–60)", row.get("mar_long", [])), unsafe_allow_html=True)
 
-            st.markdown(
-                """
-                <div class="rf-playbook">
-                    <div class="rf-pb-card"><b>💥 SQZ-BRK ▲/▼</b><span>Tight ribbon knot releasing with SM + RS vs NIFTY confirmation. Highest R:R breakout.</span></div>
-                    <div class="rf-pb-card"><b>🎯 PB-M30 ▲/▼</b><span>Trend intact, dipped into M10–M60 zone, reclaimed M5 with SM alignment. Low-risk entry.</span></div>
-                    <div class="rf-pb-card"><b>🚀 BO-ALIGN ▲/▼</b><span>Fresh PD/PW/PM breakout candle backed by Ribbon fan, SM &amp; RS strength.</span></div>
-                    <div class="rf-pb-card"><b>🌱 EARLY ▲/▼</b><span>SM extreme reversal or fresh Short-over-Long ribbon flip — early turn watch.</span></div>
-                    <div class="rf-pb-card"><b>⚠️ EXT Guard</b><span>Price stretched &gt; 2.8 ATR from M30. Trail winners; avoid fresh chasing entries.</span></div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+                st.markdown(
+                    """
+                    <div class="rf-playbook">
+                        <div class="rf-pb-card"><b>💥 SQZ-BRK ▲/▼</b><span>Tight ribbon knot releasing with SM + RS vs NIFTY confirmation. Highest R:R breakout.</span></div>
+                        <div class="rf-pb-card"><b>🎯 PB-M30 ▲/▼</b><span>Trend intact, dipped into M10–M60 zone, reclaimed M5 with SM alignment. Low-risk entry.</span></div>
+                        <div class="rf-pb-card"><b>🚀 BO-ALIGN ▲/▼</b><span>Fresh PD/PW/PM breakout candle backed by Ribbon fan, SM &amp; RS strength.</span></div>
+                        <div class="rf-pb-card"><b>🌱 EARLY ▲/▼</b><span>SM extreme reversal or fresh Short-over-Long ribbon flip — early turn watch.</span></div>
+                        <div class="rf-pb-card"><b>⚠️ EXT Guard</b><span>Price stretched &gt; 2.8 ATR from M30. Trail winners; avoid fresh chasing entries.</span></div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
     # ==================== TAB 5: USER MANUAL ====================
     with tab_manual:
