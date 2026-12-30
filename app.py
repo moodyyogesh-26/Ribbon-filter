@@ -427,6 +427,46 @@ def inject_theme_css(t: Dict[str, str]) -> None:
         opacity: 0.22;
     }}
     .rf-topbar > div {{ position: relative; z-index: 1; }}
+    .rf-ok-badge {{
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 15px;
+        height: 15px;
+        border-radius: 999px;
+        background: linear-gradient(135deg, #34d399 0%, #059669 100%);
+        box-shadow: 0 2px 6px rgba(16, 185, 129, 0.36);
+        vertical-align: middle;
+        margin-left: 5px;
+    }}
+    .rf-ok-badge svg {{ width: 9.5px; height: 9.5px; display: block; }}
+    .rf-data-row {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 0.78rem;
+        color: {t['muted']};
+        padding: 2px 0;
+    }}
+    .rf-data-row b {{ color: {t['text']}; font-weight: 700; }}
+    .rf-chk-ok label p {{
+        display: inline-flex !important;
+        align-items: center !important;
+        gap: 6px !important;
+        font-weight: 600 !important;
+    }}
+    .rf-chk-ok label p::after {{
+        content: "";
+        display: inline-block;
+        width: 16px;
+        height: 16px;
+        border-radius: 999px;
+        background:
+            url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.4 6.2L4.9 8.7L9.6 3.5' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/10px 10px no-repeat,
+            linear-gradient(135deg, #34d399 0%, #059669 100%);
+        box-shadow: 0 2px 6px rgba(16, 185, 129, 0.38);
+        flex-shrink: 0;
+    }}
     .rf-breadth-bar {{
         width: 100%;
         height: 7px;
@@ -2644,6 +2684,59 @@ document.querySelectorAll(".he-leg").forEach(td => {{
 </script></body></html>"""
 
 
+def _render_auto_upload_box(default_seg: str, label: str, widget_key: str) -> None:
+    """Q-Trendfilter-style instant auto-save Manual Upload (no extra Save button) with smart FO/CM detection."""
+    session_key = f"_last_upload_{widget_key}"
+    msg_key = f"_upload_msg_{widget_key}"
+    with st.expander("Manual Upload", expanded=False):
+        if msg_key in st.session_state:
+            st.success(st.session_state.pop(msg_key))
+        uploaded = st.file_uploader(
+            label,
+            type=["csv", "zip"],
+            accept_multiple_files=True,
+            key=widget_key,
+        )
+        if not uploaded:
+            st.session_state.pop(session_key, None)
+            return
+        files = uploaded if isinstance(uploaded, list) else [uploaded]
+        sig = tuple(getattr(f, "file_id", getattr(f, "name", "")) for f in files)
+        if st.session_state.get(session_key) == sig:
+            return
+        raw, disp = process_uploaded_files(uploaded)
+        if not raw:
+            st.error("Could not read valid CSV data from the uploaded file.")
+            return
+        # Auto-detect FO vs CM using actual UDiFF row values (Sgmt / FinInstrmTp)
+        target_seg = default_seg
+        try:
+            import io as _io
+            _peek = pd.read_csv(_io.BytesIO(raw), nrows=5)
+            if "Sgmt" in _peek.columns:
+                _sgmts = _peek["Sgmt"].dropna().astype(str).str.upper().str.strip().unique().tolist()
+                if "FO" in _sgmts:
+                    target_seg = "FO"
+                elif "CM" in _sgmts:
+                    target_seg = "CM"
+            elif "FinInstrmTp" in _peek.columns:
+                _tps = _peek["FinInstrmTp"].dropna().astype(str).str.upper().str.strip().unique().tolist()
+                if any(t_v in ("STF", "STO", "IDF", "IDO") for t_v in _tps):
+                    target_seg = "FO"
+                elif "STK" in _tps:
+                    target_seg = "CM"
+        except Exception:
+            pass
+        os.makedirs("data", exist_ok=True)
+        with open(FILES["FO_Bhavcopy"] if target_seg == "FO" else FILES["CM_Bhavcopy"], "wb") as f:
+            f.write(raw)
+        save_meta(f"{target_seg}_Bhav", disp)
+        st.session_state[session_key] = sig
+        routed_note = f" (auto-detected as {target_seg})" if target_seg != default_seg else ""
+        st.session_state[msg_key] = f"{target_seg} Bhavcopy updated from {disp}{routed_note}!"
+        st.rerun()
+
+
 # =====================================================================
 # LEFT SIDEBAR: AUTH, DATA & THEME
 # =====================================================================
@@ -2718,78 +2811,131 @@ def _render_left_sidebar(provider: str, access_token: str, creds: Dict[str, Any]
         meta = load_meta()
         fo_ok = os.path.exists(FILES["FO_Bhavcopy"])
         cm_ok = os.path.exists(FILES["CM_Bhavcopy"])
-        st.caption(f"NSE.json: **{meta.get('NSE_JSON', 'Missing')}** {'✅' if meta.get('NSE_JSON') else '⚠️'}")
-        st.caption(f"FO Bhav: **{meta.get('FO_Bhav', 'Missing')}** {'✅' if fo_ok else ''}")
-        st.caption(f"CM Bhav: **{meta.get('CM_Bhav', 'Missing')}** {'✅' if cm_ok else ''}")
+        nse_ok = bool(meta.get("NSE_JSON"))
+        _ok_svg = (
+            '<span class="rf-ok-badge"><svg viewBox="0 0 12 12">'
+            '<path d="M2.4 6.2L4.9 8.7L9.6 3.5" fill="none" stroke="#ffffff" stroke-width="2" '
+            'stroke-linecap="round" stroke-linejoin="round"/></svg></span>'
+        )
+        _warn_dot = '<span style="color:#d97706;font-size:0.78rem;margin-left:5px;">●</span>'
+        st.markdown(
+            f'<div class="rf-data-row"><span>NSE.json</span><span><b>{html_lib.escape(str(meta.get("NSE_JSON", "Missing")))}</b>{_ok_svg if nse_ok else _warn_dot}</span></div>'
+            f'<div class="rf-data-row"><span>FO Bhav</span><span><b>{html_lib.escape(str(meta.get("FO_Bhav", "Missing")))}</b>{_ok_svg if fo_ok else _warn_dot}</span></div>'
+            f'<div class="rf-data-row" style="margin-bottom:6px;"><span>CM Bhav</span><span><b>{html_lib.escape(str(meta.get("CM_Bhav", "Missing")))}</b>{_ok_svg if cm_ok else _warn_dot}</span></div>',
+            unsafe_allow_html=True,
+        )
+
+        # Dynamic sleek tick mark CSS on loaded Options / Spot checkboxes
+        _chk_ok_sels = []
+        if fo_ok:
+            _chk_ok_sels.append(".st-key-rf_chk_fo_uploads label p")
+        if cm_ok:
+            _chk_ok_sels.append(".st-key-rf_chk_cm_uploads label p")
+        if _chk_ok_sels:
+            _p_sel = ", ".join(_chk_ok_sels)
+            _a_sel = ", ".join(f"{s}::after" for s in _chk_ok_sels)
+            st.markdown(
+                f"""<style>
+                {_p_sel} {{ display: inline-flex !important; align-items: center !important; gap: 7px !important; font-weight: 600 !important; }}
+                {_a_sel} {{
+                    content: "";
+                    display: inline-block;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 999px;
+                    background:
+                        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.4 6.2L4.9 8.7L9.6 3.5' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/10px 10px no-repeat,
+                        linear-gradient(135deg, #34d399 0%, #059669 100%);
+                    box-shadow: 0 2px 7px rgba(16, 185, 129, 0.42);
+                    flex-shrink: 0;
+                }}
+                </style>""",
+                unsafe_allow_html=True,
+            )
 
         if st.button("🔄 Update NSE.json", use_container_width=True):
             with st.spinner("Downloading NSE.json..."):
                 ok, msg = download_nse_json()
                 (st.success if ok else st.error)(msg)
 
-        with st.expander("📥 Fetch / Upload Bhavcopy", expanded=False):
-            today = get_ist_now().date()
-            seg = st.selectbox("Segment", ["FO", "CM"], index=0, key="bhav_seg")
-            mode = st.radio("Mode", ["Latest", "Range"], horizontal=True, key="bhav_mode")
-            if mode == "Latest":
-                d_pick = st.date_input("Date", value=today, key="bhav_date")
-                if st.button("Fetch Latest", use_container_width=True):
-                    with st.spinner(f"Fetching {seg}..."):
-                        _, raw, d_iso = fetch_single_nse_bhavcopy(d_pick, segment=seg)
-                    if raw:
-                        os.makedirs("data", exist_ok=True)
-                        with open(FILES["FO_Bhavcopy"] if seg == "FO" else FILES["CM_Bhavcopy"], "wb") as f:
-                            f.write(raw)
-                        save_meta(f"{seg}_Bhav", d_iso)
-                        st.success(f"Saved {seg} ({d_iso})")
-                        st.rerun()
-                    else:
-                        st.error("Not available for that date.")
-            else:
-                c1, c2 = st.columns(2)
-                sd = c1.date_input("From", value=today - timedelta(days=7), key="bhav_sd")
-                ed = c2.date_input("To", value=today, key="bhav_ed")
-                if st.button("Fetch Range", use_container_width=True):
-                    with st.spinner(f"Fetching {seg} range..."):
-                        raw, disp, err = fetch_nse_bhavcopy_range(sd, ed, segment=seg)
-                    if raw:
-                        os.makedirs("data", exist_ok=True)
-                        with open(FILES["FO_Bhavcopy"] if seg == "FO" else FILES["CM_Bhavcopy"], "wb") as f:
-                            f.write(raw)
-                        save_meta(f"{seg}_Bhav", disp)
-                        st.success(f"Saved {disp}")
-                        st.rerun()
-                    else:
-                        st.error(err or "Failed")
-            up_files = st.file_uploader("Upload F&O / CM CSV or ZIP", type=["csv", "zip"], accept_multiple_files=True, key="bhav_up")
-            if up_files and st.button("Save Upload", use_container_width=True):
-                raw, disp = process_uploaded_files(up_files)
+        today_ist = get_ist_now().date()
+        default_bhav_date = today_ist - timedelta(days=1)
+
+        # Q-Trendfilter style clean separate Options / Spot Bhavcopy controls
+        show_fo_up = st.checkbox(
+            "Options",
+            value=False,
+            key="rf_chk_fo_uploads",
+            help="F&O Bhavcopy — required for Options, HawkEye, and F&O Strike/Lot filtering in Inspector.",
+        )
+        if show_fo_up:
+            fo_d, fo_b = st.columns([1.3, 1.0], vertical_alignment="center")
+            fo_pick = fo_d.date_input("F&O Date", value=default_bhav_date, max_value=today_ist, key="rf_fo_pick_date", label_visibility="collapsed")
+            if fo_b.button("📥 Fetch", key="rf_fetch_fo_btn", use_container_width=True):
+                with st.spinner("Fetching F&O Bhavcopy..."):
+                    _, raw, d_iso = fetch_single_nse_bhavcopy(fo_pick, segment="FO")
                 if raw:
-                    # Auto-detect FO vs CM using actual UDiFF row values (Sgmt / FinInstrmTp)
-                    target_seg = seg
-                    try:
-                        import io as _io
-                        _peek = pd.read_csv(_io.BytesIO(raw), nrows=5)
-                        if "Sgmt" in _peek.columns:
-                            _sgmts = _peek["Sgmt"].dropna().astype(str).str.upper().str.strip().unique().tolist()
-                            if "FO" in _sgmts:
-                                target_seg = "FO"
-                            elif "CM" in _sgmts:
-                                target_seg = "CM"
-                        elif "FinInstrmTp" in _peek.columns:
-                            _tps = _peek["FinInstrmTp"].dropna().astype(str).str.upper().str.strip().unique().tolist()
-                            if any(t_v in ("STF", "STO", "IDF", "IDO") for t_v in _tps):
-                                target_seg = "FO"
-                            elif "STK" in _tps:
-                                target_seg = "CM"
-                    except Exception:
-                        pass
                     os.makedirs("data", exist_ok=True)
-                    with open(FILES["FO_Bhavcopy"] if target_seg == "FO" else FILES["CM_Bhavcopy"], "wb") as f:
+                    with open(FILES["FO_Bhavcopy"], "wb") as f:
                         f.write(raw)
-                    save_meta(f"{target_seg}_Bhav", disp)
-                    st.success(f"Saved as {target_seg} ({disp})")
+                    save_meta("FO_Bhav", d_iso)
+                    st.success(f"F&O Bhavcopy: {d_iso}")
                     st.rerun()
+                else:
+                    st.error("No F&O Bhavcopy found for that date.")
+            with st.expander("Fetch F&O Date Range", expanded=False):
+                fo_range = st.date_input(
+                    "F&O Date Range",
+                    value=(today_ist - timedelta(days=7), default_bhav_date),
+                    max_value=today_ist,
+                    key="rf_fo_range_pick",
+                    label_visibility="collapsed",
+                )
+                if st.button("📥 Fetch F&O Range", key="rf_fetch_fo_rng_btn", use_container_width=True):
+                    if isinstance(fo_range, (list, tuple)):
+                        sd = fo_range[0]
+                        ed = fo_range[1] if len(fo_range) > 1 else sd
+                    else:
+                        sd = ed = fo_range
+                    with st.spinner(f"Fetching F&O ({sd} to {ed})..."):
+                        raw, disp, err = fetch_nse_bhavcopy_range(sd, ed, segment="FO")
+                    if raw:
+                        os.makedirs("data", exist_ok=True)
+                        with open(FILES["FO_Bhavcopy"], "wb") as f:
+                            f.write(raw)
+                        save_meta("FO_Bhav", disp)
+                        st.success(f"F&O Data: {disp}")
+                        st.rerun()
+                    else:
+                        st.error(err or "No F&O files found in range.")
+            _render_auto_upload_box("FO", "Upload F&O Bhavcopy (CSV/ZIP)", "rf_fo_up_auto")
+            if fo_ok and meta.get("FO_Bhav"):
+                st.caption(f"📅 F&O Data: {meta['FO_Bhav']}")
+
+        show_cm_up = st.checkbox(
+            "Spot",
+            value=False,
+            key="rf_chk_cm_uploads",
+            help="CM Bhavcopy — optional EOD fallback for Spot LTP, % CHG & PD/PW/PM levels when offline.",
+        )
+        if show_cm_up:
+            cm_d, cm_b = st.columns([1.3, 1.0], vertical_alignment="center")
+            cm_pick = cm_d.date_input("CM Date", value=default_bhav_date, max_value=today_ist, key="rf_cm_pick_date", label_visibility="collapsed")
+            if cm_b.button("📥 Fetch", key="rf_fetch_cm_btn", use_container_width=True):
+                with st.spinner("Fetching CM Bhavcopy..."):
+                    _, raw, d_iso = fetch_single_nse_bhavcopy(cm_pick, segment="CM")
+                if raw:
+                    os.makedirs("data", exist_ok=True)
+                    with open(FILES["CM_Bhavcopy"], "wb") as f:
+                        f.write(raw)
+                    save_meta("CM_Bhav", d_iso)
+                    st.success(f"CM Bhavcopy: {d_iso}")
+                    st.rerun()
+                else:
+                    st.error("No CM Bhavcopy found for that date.")
+            _render_auto_upload_box("CM", "Upload NSE CM Bhavcopy (CSV/ZIP)", "rf_cm_up_auto")
+            if cm_ok and meta.get("CM_Bhav"):
+                st.caption(f"📅 CM Data: {meta['CM_Bhav']}")
 
         st.markdown("---")
         st.markdown("#### Auto Refresh")
@@ -3039,9 +3185,6 @@ def main() -> None:
             <div class="rf-badges">
                 {status_pill}
                 <span class="rf-pill rf-pill-mode">{cfg['ma_type']} · TF {tf_lbl}</span>
-                <span class="rf-pill">NSE: {meta.get('NSE_JSON', '—')}</span>
-                <span class="rf-pill">CM: {meta.get('CM_Bhav', '—')}</span>
-                <span class="rf-pill">FO: {meta.get('FO_Bhav', '—')}</span>
             </div>
         </div>
         """,
@@ -3264,7 +3407,7 @@ def main() -> None:
     with tab_opts:
         if not os.path.exists(FILES["FO_Bhavcopy"]) or fo_df.empty:
             st.markdown(
-                f'<div class="rf-onboard"><div class="rf-onboard-title">F&amp;O Bhavcopy needed for ATM Options</div><div class="rf-onboard-sub">Open <b>Fetch / Upload Bhavcopy</b> in the left sidebar and fetch the latest <b>FO</b> segment to scan ATM CE &amp; PE contracts with MA Ribbons, Strength Meter &amp; RS vs NIFTY.</div></div>',
+                f'<div class="rf-onboard"><div class="rf-onboard-title">F&amp;O Bhavcopy needed for ATM Options</div><div class="rf-onboard-sub">Check <b>Options</b> under <b>Data Files</b> in the left sidebar to fetch or upload the latest F&amp;O file and scan ATM CE &amp; PE contracts with MA Ribbons, Strength Meter &amp; RS vs NIFTY.</div></div>',
                 unsafe_allow_html=True,
             )
         else:
