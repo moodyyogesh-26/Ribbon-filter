@@ -1359,6 +1359,54 @@ def sort_scanner_df(df: pd.DataFrame, sort_sel: str) -> pd.DataFrame:
 # =====================================================================
 # INTERACTIVE SVG HOVER CHART PAYLOAD
 # =====================================================================
+def compute_msh_msl(high: np.ndarray, low: np.ndarray, close: np.ndarray) -> Dict[str, Any]:
+    """Exact MomentumDesk MSH/MSL pivot & negation tracking for chart overlays."""
+    n = len(close)
+    active: List[Dict[str, Any]] = []
+    if n < 3:
+        return {"active": active, "nearest_msh": None, "nearest_msl": None}
+
+    def _ph(i: int, lr: int) -> bool:
+        if i - lr < 0 or i + lr >= n:
+            return False
+        v = high[i]
+        return all(high[j] < v for j in range(i - lr, i + lr + 1) if j != i)
+
+    def _pl(i: int, lr: int) -> bool:
+        if i - lr < 0 or i + lr >= n:
+            return False
+        v = low[i]
+        return all(low[j] > v for j in range(i - lr, i + lr + 1) if j != i)
+
+    seen = set()
+    for i in range(1, n):
+        allow_h = low[i] < low[i - 1]
+        allow_l = high[i] > high[i - 1]
+        for lr in (1, 2):
+            idx = i - lr
+            if idx >= lr:
+                if allow_h and _ph(idx, lr) and (idx, 1) not in seen:
+                    seen.add((idx, 1))
+                    active.append({"bar": idx, "level": float(high[idx]), "typ": 1})
+                if allow_l and _pl(idx, lr) and (idx, -1) not in seen:
+                    seen.add((idx, -1))
+                    active.append({"bar": idx, "level": float(low[idx]), "typ": -1})
+        ci = close[i]
+        active = [
+            s for s in active
+            if not ((s["typ"] == 1 and ci > s["level"]) or (s["typ"] == -1 and ci < s["level"]))
+        ]
+
+    last_c = float(close[-1]) if n > 0 else 0.0
+    msh_above = sorted([s["level"] for s in active if s["typ"] == 1 and s["level"] >= last_c * 0.999])
+    msl_below = sorted([s["level"] for s in active if s["typ"] == -1 and s["level"] <= last_c * 1.001], reverse=True)
+    return {
+        "active": active,
+        "nearest_msh": msh_above[0] if msh_above else None,
+        "nearest_msl": msl_below[0] if msl_below else None,
+    }
+
+
 def build_hover_chart_data(
     df_in: Optional[pd.DataFrame],
     bench_ts_ns: Optional[np.ndarray],
@@ -1402,6 +1450,7 @@ def build_hover_chart_data(
     ma_price = compute_ma(c_full, JSTT_RSI_LEN, JSTT_MA_TYPE, v_full)
     jstt_str = compute_rsi(ma_price, JSTT_RSI_LEN)
     jstt_mtr = compute_ma(jstt_str, JSTT_METER_LEN, JSTT_METER_TYPE, v_full)
+    st_info = compute_msh_msl(h_full, l_full, c_full)
 
     if bench_ts_ns is not None and bench_close is not None and len(bench_ts_ns) > 0:
         s_ts_ns = _ts_to_epoch_ns(ts_ser)
@@ -1427,7 +1476,10 @@ def build_hover_chart_data(
         return None if (v is None or math.isnan(v)) else round(float(v), nd)
 
     is_daily = str(tf_label) == "D"
+    import calendar as _cal
     bars: List[list] = []
+    times: List[int] = []
+    prev_ep = 0
     for k, dt in enumerate(ts_slice):
         i = start + k
         yr, mo, dy = dt.year, dt.month, dt.day
@@ -1437,9 +1489,15 @@ def build_hover_chart_data(
         if is_daily:
             t_lbl = dt.strftime("%d %b")
             day_lbl = dt.strftime("%b") if (k > 0 and dy <= 7 and ts_slice[k - 1].month != mo) else ""
+            ep = int(_cal.timegm((yr, mo, dy, 0, 0, 0)))
         else:
             t_lbl = f"{dt.hour:02d}:{dt.minute:02d}"
             day_lbl = str(dy) if is_new_day else ""
+            ep = int(_cal.timegm((yr, mo, dy, dt.hour, dt.minute, 0)))
+        if k > 0 and ep <= prev_ep:
+            ep = prev_ep + 1
+        prev_ep = ep
+        times.append(ep)
 
         s_vals = [_r(short_mas[p][i]) for p in SHORT_PERIODS]
         l_vals = [_r(long_mas[p][i]) for p in LONG_PERIODS]
@@ -1460,6 +1518,12 @@ def build_hover_chart_data(
             _r(rs_sma_arr[i], 4),# [14] RS SMA(50)
         ])
 
+    pins = [
+        [int(s["bar"] - start), round(float(s["level"]), 2), int(s["typ"])]
+        for s in st_info["active"]
+        if s["bar"] >= start
+    ]
+
     return {
         "tf": str(tf_label),
         "ma": str(ma_type),
@@ -1467,5 +1531,9 @@ def build_hover_chart_data(
         "mtr": _r(jstt_mtr[-1], 1),
         "rs": _r(rs_arr[-1], 4),
         "rs50": _r(rs_sma_arr[-1], 4),
+        "msh": _r(st_info["nearest_msh"], 2) if st_info["nearest_msh"] is not None else None,
+        "msl": _r(st_info["nearest_msl"], 2) if st_info["nearest_msl"] is not None else None,
+        "pins": pins,
+        "times": times,
         "bars": bars,
     }

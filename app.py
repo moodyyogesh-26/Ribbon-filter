@@ -32,6 +32,14 @@ from broker_api import (
     login_definedge_step1,
     login_definedge_step2,
 )
+from lwc_charts import (
+    HOVER_PORTAL_JS,
+    build_chart_cfg_js,
+    build_inspector_lwc_html,
+    build_ribbon_radar_html,
+    get_portal_css,
+    publish_lwc_runtime_html,
+)
 from manual import render_user_manual
 from nse_data import (
     FILES,
@@ -218,6 +226,17 @@ DEFAULT_FILTERS: Dict[str, Any] = {
     "show_time_hl": False,
     "time_hl_lower": 915,
     "time_hl_upper": 1530,
+    "chart_show_struct": True,
+    "chart_show_mar": True,
+    "chart_show_sm": True,
+    "chart_show_rs": True,
+    "chart_show_price_line": True,
+    "chart_show_short_rib": True,
+    "chart_show_long_rib": True,
+    "chart_day_sep": True,
+    "chart_fit_days": 6,
+    "chart_bars": 160,
+    "chart_popup_width": 750,
     "cols": {
         "score": True,
         "setup": True,
@@ -510,6 +529,29 @@ def inject_theme_css(t: Dict[str, str]) -> None:
     }}
     .rf-pb-card b {{ display: block; font-size: 0.79rem; margin-bottom: 2px; color: {t['text']}; }}
     .rf-pb-card span {{ color: {t['muted']}; line-height: 1.35; }}
+    /* Mobile & Tablet responsive adjustments (matching MomentumDesk) */
+    [data-baseweb="tab-list"] {{
+        overflow-x: auto !important;
+        overflow-y: hidden !important;
+        flex-wrap: nowrap !important;
+        -webkit-overflow-scrolling: touch !important;
+        scrollbar-width: none !important;
+    }}
+    [data-baseweb="tab-list"]::-webkit-scrollbar {{ display: none !important; }}
+    @media (max-width: 900px) {{
+        .block-container {{ padding: 2.8rem 0.75rem 1.4rem 0.75rem !important; }}
+        .rf-kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 8px !important; }}
+        button[data-baseweb="tab"] {{ padding: 0.44rem 0.70rem !important; font-size: 0.78rem !important; }}
+    }}
+    @media (max-width: 600px) {{
+        .block-container {{ padding: 2.6rem 0.45rem 1.2rem 0.45rem !important; }}
+        .rf-title {{ font-size: 1.08rem !important; }}
+        .rf-subtitle {{ font-size: 0.67rem !important; }}
+        .rf-pill {{ padding: 2.5px 7px !important; font-size: 0.66rem !important; }}
+        .rf-kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 6px !important; }}
+        .rf-kpi-value {{ font-size: 1.05rem !important; }}
+        button[data-baseweb="tab"] {{ padding: 0.42rem 0.56rem !important; font-size: 0.74rem !important; }}
+    }}
     .rf-title {{
         margin: 0;
         color: {t['text']};
@@ -1319,7 +1361,7 @@ def _build_ribbon_radar_svg(df: pd.DataFrame, t: Dict[str, str]) -> str:
         su = html_lib.escape(str(r.get("Setup", "")))
         tip = f'{sym} · Score {sc} ({r.get("Grade","")}) · {su} · RS {rv:+.2f}% · Ext {ex:+.2f} ATR'
         circles_svg.append(
-            f'<g><title>{tip}</title>'
+            f'<g class="rnode" data-sym="{sym}"><title>{tip}</title>'
             f'<circle cx="{bx:.1f}" cy="{by:.1f}" r="{rad:.1f}" fill="{col}" fill-opacity="0.76" stroke="#ffffff" stroke-width="1.3"/></g>'
         )
 
@@ -1349,7 +1391,7 @@ def _build_ribbon_radar_svg(df: pd.DataFrame, t: Dict[str, str]) -> str:
             lx, ly, anc, box = chosen
             placed_boxes.append(box)
             labels_svg.append(
-                f'<text x="{lx:.1f}" y="{ly:.1f}" font-size="8.6" font-weight="800" text-anchor="{anc}" fill="{t["text"]}" pointer-events="none">{sym}</text>'
+                f'<text class="rlabel" x="{lx:.1f}" y="{ly:.1f}" font-size="8.6" font-weight="800" text-anchor="{anc}" fill="{t["text"]}" pointer-events="none">{sym}</text>'
             )
 
     out.extend(circles_svg)
@@ -1564,47 +1606,24 @@ _SELECTION_AND_CTX_JS = r"""
     });
   }
 
-  // Right-click TradingView context menu (exact Q-Trendfilter style!)
-  function openTvCtx(tvRaw, clientX, clientY) {
-    const sym = String(tvRaw || "").trim().replace(/,+$/, "").trim();
-    if (!sym || sym === "—") return;
-    hideOwnPop();
-    const chartUrl = "https://in.tradingview.com/chart/?symbol=" + encodeURIComponent(sym) + "&interval=" + encodeURIComponent(SCAN_TF);
-    const sel = getSelectedText();
-    let html =
-      '<div class="ctx-hdr">' + esc(sym) + '</div>' +
-      '<a href="' + chartUrl + '" target="_blank" rel="noopener noreferrer" data-ctx-close="1">📈 Open Chart (' + esc(SCAN_TF) + ')</a>' +
-      '<button type="button" id="rf-global-copy-btn">📋 Copy Ticker</button>';
-    if (sel.count > 1) {
-      html += '<button type="button" id="rf-global-copy-sel-btn">📑 Copy Selected (' + sel.count + ' cells)</button>';
-    }
-    ctx.innerHTML = html;
-    const cbtn = pDoc.getElementById("rf-global-copy-btn");
-    if (cbtn) cbtn.addEventListener("click", () => { writeClipboard(sym, "Copied " + sym); ctx.style.display = "none"; });
-    const sbtn = pDoc.getElementById("rf-global-copy-sel-btn");
-    if (sbtn) sbtn.addEventListener("click", () => { copySelected(null); ctx.style.display = "none"; });
-    ctx.querySelectorAll("[data-ctx-close]").forEach(a => a.addEventListener("click", () => setTimeout(() => { ctx.style.display = "none"; }, 30)));
-    const pt = toParentPt(clientX, clientY);
-    const vw = pWin.innerWidth || window.innerWidth;
-    const vh = pWin.innerHeight || window.innerHeight;
-    ctx.style.display = "block";
-    const mw = ctx.offsetWidth || 210;
-    const mh = ctx.offsetHeight || 115;
-    let left = pt.x + 4, top = pt.y + 4;
-    if (left + mw > vw - 8) left = Math.max(8, pt.x - mw - 4);
-    if (top + mh > vh - 8) top = Math.max(8, pt.y - mh - 4);
-    ctx.style.left = left + "px";
-    ctx.style.top = top + "px";
-  }
-
+  // Right-click context menu (exact MomentumDesk style: Open in Inspector, TradingView, Copy!)
   tbody.addEventListener("contextmenu", e => {
     const td = e.target.closest("td.tv-cell, td.sym-cell");
     if (!td) return;
-    const tvSym = td.getAttribute("data-tv") || td.textContent;
-    if (!tvSym || tvSym.trim() === "—") return;
+    const tvSym = (td.getAttribute("data-tv") || td.textContent || "").trim().replace(/,+$/, "");
+    if (!tvSym || tvSym === "—") return;
     e.preventDefault();
     e.stopPropagation();
-    openTvCtx(tvSym, e.clientX, e.clientY);
+    const tr = td.closest("tr");
+    const symCell = tr ? tr.querySelector("td.sym-cell") : null;
+    const baseSym = symCell
+      ? ((symCell.querySelector(".sym-name") || symCell).textContent || "").replace("👁", "").trim()
+      : tvSym.replace(/^NSE:/i, "");
+    const sel = getSelectedText();
+    if (typeof showRfCtx === "function") {
+      showRfCtx(tvSym, baseSym, "", e.clientX, e.clientY, sel.count, () => copySelected(null));
+      return;
+    }
   });
 
   document.addEventListener("mousedown", e => { if (!ctx.contains(e.target)) ctx.style.display = "none"; });
@@ -1626,7 +1645,6 @@ _SELECTION_AND_CTX_JS = r"""
   if (wrap) wrap.addEventListener("scroll", () => { ctx.style.display = "none"; });
   window.addEventListener("pagehide", hideOwnPop);
   window.addEventListener("beforeunload", hideOwnPop);
-  window.addEventListener("blur", hideOwnPop);
 })();
 """
 
@@ -1686,6 +1704,7 @@ def _build_table_html(
 
         pop_data[rid] = {
             "name": f"{sym} {r.get('StrikePrice','')} {r.get('OptionType','')}".strip() if is_option else sym,
+            "tv": tv_sym,
             "ltp": f"₹{ltp:,.2f}",
             "pct": f"{pct:+.2f}%",
             "pctColor": pct_col,
@@ -1705,7 +1724,9 @@ def _build_table_html(
                 payload = build_hover_chart_data(
                     df_c, bench_ts_ns, bench_close,
                     tf_label=cfg["scan_tf"],
-                    ma_type=cfg["ma_type"], max_bars=56, live_ltp=lp,
+                    ma_type=cfg["ma_type"],
+                    max_bars=int(cfg.get("chart_bars", 160)),
+                    live_ltp=lp,
                 )
                 if payload:
                     chart_data[rid] = payload
@@ -1924,62 +1945,13 @@ const OWNER_ID = {json.dumps(f"tbl_{key_prefix}")};
 const DATA = {json.dumps(pop_data)};
 const CHARTS = {json.dumps(chart_data)};
 const SCAN_TF = {json.dumps(str(cfg['scan_tf']))};
+{build_chart_cfg_js(cfg)}
 const T = {{
   bg: {json.dumps(t['chart_bg'])},
   grid: {json.dumps(t['chart_grid'])},
   axis: {json.dumps(t['chart_axis'])},
 }};
-const PORTAL_CSS = `
-#rf-global-pop, #rf-global-pop * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-#rf-global-pop {{
-  display: none; position: fixed; z-index: 2147483000; pointer-events: none;
-  background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 12px;
-  box-shadow: 0 22px 48px rgba(15,23,42,0.28); padding: 11px; color: {t['text']};
-  max-width: min(97vw, 1180px); max-height: 94vh; overflow: auto; line-height: 1.35;
-}}
-#rf-global-pop .pop-hdr {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 6px; margin-bottom: 7px; border-bottom: 1px solid {t['border']}; }}
-#rf-global-pop .pop-title {{ font-weight: 800; font-size: 13.5px; color: {t['text']}; }}
-#rf-global-pop .pop-sub {{ font-size: 11.2px; color: {t['muted']}; font-weight: 600; }}
-#rf-global-pop .pop-body {{ display: flex; gap: 10px; align-items: flex-start; }}
-#rf-global-pop .pop-tbls {{ display: flex; gap: 7px; flex-shrink: 0; }}
-#rf-global-pop table.mar {{ border-collapse: separate; border-spacing: 0; font-size: 10.4px; border: 1px solid {t['border']}; border-radius: 8px; overflow: hidden; min-width: 118px; width: auto; margin: 0; }}
-#rf-global-pop table.mar th {{ background: {t['tbl_head']}; color: {t['tbl_head_txt']}; padding: 4px 7px; font-weight: 800; white-space: nowrap; text-align: left; font-size: 10px; border: none; border-bottom: 1px solid {t['border']}; }}
-#rf-global-pop table.mar td {{ padding: 3.5px 6px; border: none; border-bottom: 1px solid {t['border']}; white-space: nowrap; font-variant-numeric: tabular-nums; line-height: 1.25; background: transparent; }}
-#rf-global-pop table.mar tbody tr:last-child td {{ border-bottom: none; }}
-#rf-global-pop table.mar tr.is-ltp td {{ background: rgba(37,99,235,0.08); color: #1d4ed8; font-weight: 800; }}
-#rf-global-pop table.mar tr.is-brk td {{ background: rgba(245,158,11,0.08); }}
-#rf-global-pop table.mar tr.is-m5 td {{ background: rgba(16,185,129,0.07); }}
-#rf-global-pop table.mar tr.is-m5-dn td {{ background: rgba(100,116,139,0.06); }}
-#rf-global-pop .mar-bar-wrap {{ width: 32px; height: 5px; border-radius: 999px; background: rgba(148,163,184,0.22); overflow: hidden; display: inline-block; vertical-align: middle; margin: 0 3px; }}
-#rf-global-pop .mar-bar {{ height: 100%; border-radius: 999px; }}
-#rf-global-pop .mar-tag {{ font-size: 9px; font-weight: 800; padding: 1px 4px; border-radius: 999px; margin-left: 3px; vertical-align: middle; }}
-#rf-global-pop .mar-lbl {{ text-align: left; font-weight: 700; color: {t['text']}; }}
-#rf-global-pop .mar-val {{ text-align: right; font-weight: 700; }}
-#rf-global-pop .pop-foot {{ font-size: 10.8px; color: {t['muted']}; margin-top: 6px; }}
-#rf-global-pop .tri-grid {{ display: flex; gap: 8px; align-items: flex-start; }}
-#rf-global-pop .leg-card {{ border: 1px solid {t['border']}; border-radius: 9px; padding: 6px; background: {t['chart_bg']}; }}
-#rf-global-pop .leg-hdr {{ display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; font-size: 11px; }}
-#rf-global-pop .leg-title {{ font-weight: 800; color: {t['text']}; }}
-#rf-global-pop .leg-sub {{ font-size: 10px; color: {t['muted']}; font-weight: 600; }}
-#rf-global-ctx, #rf-global-ctx * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-#rf-global-ctx {{
-  display: none; position: fixed; z-index: 2147483001;
-  background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 8px;
-  box-shadow: 0 12px 28px rgba(15,23,42,0.26); padding: 4px; min-width: 190px;
-}}
-#rf-global-ctx a, #rf-global-ctx button {{
-  display: block; width: 100%; text-align: left; background: transparent; border: none;
-  padding: 7px 10px; font-size: 12px; font-weight: 600; color: {t['text']}; text-decoration: none; cursor: pointer; border-radius: 6px;
-}}
-#rf-global-ctx a:hover, #rf-global-ctx button:hover {{ background: {t['row_hover']}; }}
-#rf-global-ctx .ctx-hdr {{ font-size: 10.5px; font-weight: 700; color: {t['muted']}; padding: 5px 10px 3px; border-bottom: 1px solid {t['border']}; margin-bottom: 2px; }}
-#rf-global-toast {{
-  position: fixed; bottom: 16px; right: 18px; z-index: 2147483002; display: none;
-  background: #1d4ed8; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  font-size: 11.5px; font-weight: 700; padding: 6px 12px; border-radius: 7px;
-  box-shadow: 0 6px 18px rgba(15,23,42,0.24); pointer-events: none;
-}}
-`;
+const PORTAL_CSS = {json.dumps(get_portal_css(t))};
 const pWin = (() => {{
   try {{
     if (window.parent && window.parent !== window && window.parent.document && window.parent.document.body) return window.parent;
@@ -1997,7 +1969,6 @@ if (!ctx) {{ ctx = pDoc.createElement("div"); ctx.id = "rf-global-ctx"; pDoc.bod
 if (!pWin.__rfCtxDismissBound) {{
   pWin.__rfCtxDismissBound = true;
   pDoc.addEventListener("click", ev => {{ if (!ctx.contains(ev.target)) ctx.style.display = "none"; }});
-  pDoc.addEventListener("scroll", () => {{ if (pop.dataset.owner) pop.style.display = "none"; }}, true);
 }}
 function toParentPt(x, y) {{
   if (pWin === window) return {{ x, y }};
@@ -2007,10 +1978,8 @@ function toParentPt(x, y) {{
   }} catch (err) {{}}
   return {{ x, y }};
 }}
-function hideOwnPop() {{
-  if (pop.dataset.owner === OWNER_ID) pop.style.display = "none";
-}}
 function esc(s) {{ return String(s ?? "").replace(/[&<>"']/g, m => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m])); }}
+{HOVER_PORTAL_JS}
 
 function renderMar(rows, title) {{
   if (!rows || !rows.length) return "";
@@ -2025,7 +1994,7 @@ function renderMar(rows, title) {{
   const ordCol = bullBrks === 0 ? "#059669" : (bearBrks === 0 ? "#dc2626" : "#b45309");
   const ltpRank = rows.findIndex(r => r.is_ltp) + 1;
 
-  let h = '<table class="mar"><thead><tr><th colspan="3" style="white-space:nowrap;">' +
+  let h = '<table class="mar ' + (title.indexOf("Long") >= 0 ? "mar-long" : "mar-short") + '"><thead><tr><th colspan="3" style="white-space:nowrap;">' +
     esc(title) +
     '<span class="mar-tag" style="background:' + ordBg + ';color:' + ordCol + ';">' + ordTxt + '</span>' +
     '</th></tr></thead><tbody>';
@@ -2154,23 +2123,37 @@ function movePop(x, y) {{
 document.querySelectorAll(".sym-cell").forEach(td => {{
   const tr = td.closest("tr.rf-row");
   const rid = tr ? tr.dataset.rid : "";
+  const tvAttr = td.dataset.tv || "";
+  let _touchT = 0;
   td.addEventListener("mouseenter", e => {{
+    if ((Date.now() - _touchT) < 700 || pWin.__rfResizing || pWin.__rfInteracting) return;
     const d = DATA[rid]; if (!d) return;
-    const svg = renderSvg(CHARTS[rid]);
-    const mar = (d.marShort && d.marShort.length)
-      ? '<div class="pop-tbls">' + renderMar(d.marShort, "MAR-Short") + renderMar(d.marLong, "MAR-Long") + '</div>' : '';
-    pop.dataset.owner = OWNER_ID;
-    pop.innerHTML =
-      '<div class="pop-hdr">' +
-        '<div><span class="pop-title">'+esc(d.name)+'</span> &nbsp;<span class="pop-sub">'+esc(d.grade)+' · '+d.score+' · '+esc(d.setup)+' · '+esc(d.ribbon)+'</span></div>' +
-        '<div class="pop-sub">'+esc(d.ltp)+' · <span style="color:'+d.pctColor+';font-weight:800;">'+esc(d.pct)+'</span></div>' +
-      '</div>' +
-      '<div class="pop-body">'+svg+mar+'</div>' +
-      (d.reasons ? '<div class="pop-foot">⚡ '+esc(d.reasons)+'</div>' : '');
-    pop.style.display = "block"; movePop(e.clientX, e.clientY);
+    pWin.__rfOverTrigger = true; cancelHidePop();
+    showLwcPop(d, CHARTS[rid], tvAttr || d.tv, e.clientX, e.clientY, false);
   }});
-  td.addEventListener("mousemove", e => movePop(e.clientX, e.clientY));
-  td.addEventListener("mouseleave", hideOwnPop);
+  td.addEventListener("mouseleave", () => {{
+    pWin.__rfOverTrigger = false;
+    scheduleHidePop(420);
+  }});
+  td.addEventListener("touchend", e => {{
+    _touchT = Date.now();
+    const d = DATA[rid]; if (!d) return;
+    e.preventDefault();
+    const now = Date.now();
+    const baseSym = String(d.name || "").split(" ")[0].trim();
+    if (td.dataset.lt && (now - Number(td.dataset.lt)) < 380) {{
+      td.dataset.lt = ""; openInInspector(baseSym); return;
+    }}
+    td.dataset.lt = String(now);
+    const t0 = (e.changedTouches && e.changedTouches[0]) || {{ clientX: 200, clientY: 200 }};
+    showLwcPop(d, CHARTS[rid], tvAttr || d.tv, t0.clientX, t0.clientY, true);
+  }});
+  td.addEventListener("dblclick", e => {{
+    e.preventDefault(); e.stopPropagation();
+    const d = DATA[rid] || {{}};
+    const baseSym = String(d.name || ((td.querySelector(".sym-name") || td).textContent || "")).split(" ")[0].trim();
+    if (baseSym) openInInspector(baseSym);
+  }});
 }});
 {_SELECTION_AND_CTX_JS}
 </script></body></html>"""
@@ -2269,6 +2252,8 @@ def _build_hawkeye_table_html(
             pct_v = float(rec.get("% CHG", 0.0) or 0.0)
             return {
                 "title": fallback_lbl,
+                "sym": sym,
+                "tv": str(rec.get("Tradingview Scrip", tv_sym) or tv_sym).rstrip(",").strip(),
                 "ltp": f"₹{ltp_v:,.2f}" if ltp_v > 0 else "—",
                 "pct": f"{pct_v:+.2f}%" if ltp_v > 0 else "—",
                 "pctColor": t["kpi_green"] if pct_v > 0 else (t["kpi_red"] if pct_v < 0 else t["muted"]),
@@ -2297,12 +2282,13 @@ def _build_hawkeye_table_html(
             df_pe = fo_candles.get(pe_k)
             df_sp = sp_candles.get(sym)
             entry: Dict[str, Any] = {}
+            _he_bars = max(60, min(180, int(cfg.get("chart_bars", 160))))
             if df_ce is not None and not df_ce.empty:
-                entry["ce"] = build_hover_chart_data(df_ce, bench_ts_ns, bench_close, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=48, live_ltp=ltp_cache.get(ce_k))
+                entry["ce"] = build_hover_chart_data(df_ce, bench_ts_ns, bench_close, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=_he_bars, live_ltp=ltp_cache.get(ce_k))
             if df_sp is not None and not df_sp.empty:
-                entry["sp"] = build_hover_chart_data(df_sp, bench_ts_ns, bench_close, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=48, live_ltp=ltp_cache.get(str(sp.get(key_col, ""))))
+                entry["sp"] = build_hover_chart_data(df_sp, bench_ts_ns, bench_close, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=_he_bars, live_ltp=ltp_cache.get(str(sp.get(key_col, ""))))
             if df_pe is not None and not df_pe.empty:
-                entry["pe"] = build_hover_chart_data(df_pe, bench_ts_ns, bench_close, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=48, live_ltp=ltp_cache.get(pe_k))
+                entry["pe"] = build_hover_chart_data(df_pe, bench_ts_ns, bench_close, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=_he_bars, live_ltp=ltp_cache.get(pe_k))
             if entry:
                 chart_data[rid] = entry
 
@@ -2430,58 +2416,9 @@ const OWNER_ID = "hawkeye";
 const DATA = {json.dumps(pop_data)};
 const CHARTS = {json.dumps(chart_data)};
 const SCAN_TF = {json.dumps(str(cfg['scan_tf']))};
+{build_chart_cfg_js(cfg)}
 const T = {{ bg: {json.dumps(t['chart_bg'])}, grid: {json.dumps(t['chart_grid'])}, axis: {json.dumps(t['chart_axis'])} }};
-const PORTAL_CSS = `
-#rf-global-pop, #rf-global-pop * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-#rf-global-pop {{
-  display: none; position: fixed; z-index: 2147483000; pointer-events: none;
-  background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 12px;
-  box-shadow: 0 22px 48px rgba(15,23,42,0.28); padding: 11px; color: {t['text']};
-  max-width: min(97vw, 1180px); max-height: 94vh; overflow: auto; line-height: 1.35;
-}}
-#rf-global-pop .pop-hdr {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 6px; margin-bottom: 7px; border-bottom: 1px solid {t['border']}; }}
-#rf-global-pop .pop-title {{ font-weight: 800; font-size: 13.5px; color: {t['text']}; }}
-#rf-global-pop .pop-sub {{ font-size: 11.2px; color: {t['muted']}; font-weight: 600; }}
-#rf-global-pop .pop-body {{ display: flex; gap: 10px; align-items: flex-start; }}
-#rf-global-pop .pop-tbls {{ display: flex; gap: 7px; flex-shrink: 0; }}
-#rf-global-pop table.mar {{ border-collapse: separate; border-spacing: 0; font-size: 10.4px; border: 1px solid {t['border']}; border-radius: 8px; overflow: hidden; min-width: 118px; width: auto; margin: 0; }}
-#rf-global-pop table.mar th {{ background: {t['tbl_head']}; color: {t['tbl_head_txt']}; padding: 4px 7px; font-weight: 800; white-space: nowrap; text-align: left; font-size: 10px; border: none; border-bottom: 1px solid {t['border']}; }}
-#rf-global-pop table.mar td {{ padding: 3.5px 6px; border: none; border-bottom: 1px solid {t['border']}; white-space: nowrap; font-variant-numeric: tabular-nums; line-height: 1.25; background: transparent; }}
-#rf-global-pop table.mar tbody tr:last-child td {{ border-bottom: none; }}
-#rf-global-pop table.mar tr.is-ltp td {{ background: rgba(37,99,235,0.08); color: #1d4ed8; font-weight: 800; }}
-#rf-global-pop table.mar tr.is-brk td {{ background: rgba(245,158,11,0.08); }}
-#rf-global-pop table.mar tr.is-m5 td {{ background: rgba(16,185,129,0.07); }}
-#rf-global-pop table.mar tr.is-m5-dn td {{ background: rgba(100,116,139,0.06); }}
-#rf-global-pop .mar-bar-wrap {{ width: 32px; height: 5px; border-radius: 999px; background: rgba(148,163,184,0.22); overflow: hidden; display: inline-block; vertical-align: middle; margin: 0 3px; }}
-#rf-global-pop .mar-bar {{ height: 100%; border-radius: 999px; }}
-#rf-global-pop .mar-tag {{ font-size: 9px; font-weight: 800; padding: 1px 4px; border-radius: 999px; margin-left: 3px; vertical-align: middle; }}
-#rf-global-pop .mar-lbl {{ text-align: left; font-weight: 700; color: {t['text']}; }}
-#rf-global-pop .mar-val {{ text-align: right; font-weight: 700; }}
-#rf-global-pop .pop-foot {{ font-size: 10.8px; color: {t['muted']}; margin-top: 6px; }}
-#rf-global-pop .tri-grid {{ display: flex; gap: 8px; align-items: flex-start; }}
-#rf-global-pop .leg-card {{ border: 1px solid {t['border']}; border-radius: 9px; padding: 6px; background: {t['chart_bg']}; }}
-#rf-global-pop .leg-hdr {{ display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; font-size: 11px; }}
-#rf-global-pop .leg-title {{ font-weight: 800; color: {t['text']}; }}
-#rf-global-pop .leg-sub {{ font-size: 10px; color: {t['muted']}; font-weight: 600; }}
-#rf-global-ctx, #rf-global-ctx * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-#rf-global-ctx {{
-  display: none; position: fixed; z-index: 2147483001;
-  background: {t['surface']}; border: 1px solid {t['border']}; border-radius: 8px;
-  box-shadow: 0 12px 28px rgba(15,23,42,0.26); padding: 4px; min-width: 190px;
-}}
-#rf-global-ctx a, #rf-global-ctx button {{
-  display: block; width: 100%; text-align: left; background: transparent; border: none;
-  padding: 7px 10px; font-size: 12px; font-weight: 600; color: {t['text']}; text-decoration: none; cursor: pointer; border-radius: 6px;
-}}
-#rf-global-ctx a:hover, #rf-global-ctx button:hover {{ background: {t['row_hover']}; }}
-#rf-global-ctx .ctx-hdr {{ font-size: 10.5px; font-weight: 700; color: {t['muted']}; padding: 5px 10px 3px; border-bottom: 1px solid {t['border']}; margin-bottom: 2px; }}
-#rf-global-toast {{
-  position: fixed; bottom: 16px; right: 18px; z-index: 2147483002; display: none;
-  background: #1d4ed8; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  font-size: 11.5px; font-weight: 700; padding: 6px 12px; border-radius: 7px;
-  box-shadow: 0 6px 18px rgba(15,23,42,0.24); pointer-events: none;
-}}
-`;
+const PORTAL_CSS = {json.dumps(get_portal_css(t))};
 const pWin = (() => {{
   try {{
     if (window.parent && window.parent !== window && window.parent.document && window.parent.document.body) return window.parent;
@@ -2499,7 +2436,6 @@ if (!ctx) {{ ctx = pDoc.createElement("div"); ctx.id = "rf-global-ctx"; pDoc.bod
 if (!pWin.__rfCtxDismissBound) {{
   pWin.__rfCtxDismissBound = true;
   pDoc.addEventListener("click", ev => {{ if (!ctx.contains(ev.target)) ctx.style.display = "none"; }});
-  pDoc.addEventListener("scroll", () => {{ if (pop.dataset.owner) pop.style.display = "none"; }}, true);
 }}
 function toParentPt(x, y) {{
   if (pWin === window) return {{ x, y }};
@@ -2509,10 +2445,8 @@ function toParentPt(x, y) {{
   }} catch (err) {{}}
   return {{ x, y }};
 }}
-function hideOwnPop() {{
-  if (pop.dataset.owner === OWNER_ID) pop.style.display = "none";
-}}
 function esc(s) {{ return String(s ?? "").replace(/[&<>"']/g, m => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[m])); }}
+{HOVER_PORTAL_JS}
 
 function renderMar(rows, title) {{
   if (!rows || !rows.length) return "";
@@ -2527,7 +2461,7 @@ function renderMar(rows, title) {{
   const ordCol = bullBrks === 0 ? "#059669" : (bearBrks === 0 ? "#dc2626" : "#b45309");
   const ltpRank = rows.findIndex(r => r.is_ltp) + 1;
 
-  let h = '<table class="mar"><thead><tr><th colspan="3" style="white-space:nowrap;">' +
+  let h = '<table class="mar ' + (title.indexOf("Long") >= 0 ? "mar-long" : "mar-short") + '"><thead><tr><th colspan="3" style="white-space:nowrap;">' +
     esc(title) +
     '<span class="mar-tag" style="background:' + ordBg + ';color:' + ordCol + ';">' + ordTxt + '</span>' +
     '</th></tr></thead><tbody>';
@@ -2647,38 +2581,48 @@ function legCardHtml(info, ch, W, H, accent) {{
 
 document.querySelectorAll(".he-all").forEach(td => {{
   const rid = td.dataset.rid;
+  let _tT = 0;
   td.addEventListener("mouseenter", e => {{
+    if ((Date.now() - _tT) < 700 || pWin.__rfResizing || pWin.__rfInteracting) return;
     const d = DATA[rid], ch = CHARTS[rid] || {{}};
     if (!d) return;
-    const vw = pWin.innerWidth || window.innerWidth;
-    const availW = Math.max(170, Math.min(340, Math.floor((vw - 92) / 3)));
-    pop.dataset.owner = OWNER_ID;
-    pop.innerHTML = '<div class="tri-grid">' +
-      legCardHtml(d.ce, ch.ce, availW, 235, "#10b981") +
-      legCardHtml(d.sp, ch.sp, availW, 235, "#2563eb") +
-      legCardHtml(d.pe, ch.pe, availW, 235, "#ef4444") +
-    '</div>';
-    pop.style.display = "block"; movePop(e.clientX, e.clientY);
+    pWin.__rfOverTrigger = true; cancelHidePop();
+    showTriLwcPop(d.sym, d, ch, e.clientX, e.clientY, false);
   }});
-  td.addEventListener("mousemove", e => movePop(e.clientX, e.clientY));
-  td.addEventListener("mouseleave", hideOwnPop);
+  td.addEventListener("mouseleave", () => {{ pWin.__rfOverTrigger = false; scheduleHidePop(420); }});
+  td.addEventListener("dblclick", e => {{
+    e.preventDefault(); e.stopPropagation();
+    const d = DATA[rid]; if (d && d.sym) openInInspector(d.sym);
+  }});
+  td.addEventListener("touchend", e => {{
+    _tT = Date.now();
+    const d = DATA[rid], ch = CHARTS[rid] || {{}};
+    if (!d) return;
+    e.preventDefault();
+    const now = Date.now();
+    if (td.dataset.lt && (now - Number(td.dataset.lt)) < 380) {{ td.dataset.lt = ""; openInInspector(d.sym); return; }}
+    td.dataset.lt = String(now);
+    const t0 = (e.changedTouches && e.changedTouches[0]) || {{ clientX: 200, clientY: 200 }};
+    showTriLwcPop(d.sym, d, ch, t0.clientX, t0.clientY, true);
+  }});
 }});
 
 document.querySelectorAll(".he-leg").forEach(td => {{
   const rid = td.dataset.rid, leg = td.dataset.leg;
   td.addEventListener("mouseenter", e => {{
+    if (pWin.__rfResizing || pWin.__rfInteracting) return;
     const d = DATA[rid], ch = CHARTS[rid] || {{}};
     if (!d || !d[leg]) return;
-    const info = d[leg], accent = leg==="ce"?"#10b981":(leg==="pe"?"#ef4444":"#2563eb");
-    const mar = (info.marShort && info.marShort.length) ? '<div class="pop-tbls">' + renderMar(info.marShort, "MAR-Short") + renderMar(info.marLong, "MAR-Long") + '</div>' : '';
-    const legW = (pWin.innerWidth || window.innerWidth) < 800 ? Math.max(230, (pWin.innerWidth || 720) - 330) : 420;
-    pop.dataset.owner = OWNER_ID;
-    pop.innerHTML = '<div class="tri-grid">' + legCardHtml(info, ch[leg], legW, 250, accent) + mar + '</div>' +
-      (info.reasons ? '<div class="leg-sub" style="margin-top:5px;">⚡ ' + esc(info.reasons) + '</div>' : '');
-    pop.style.display = "block"; movePop(e.clientX, e.clientY);
+    pWin.__rfOverTrigger = true; cancelHidePop();
+    const info = d[leg];
+    const tvS = info.tv || (d.sp && d.sp.tv) || ("NSE:" + d.sym);
+    showLwcPop({{ ...info, name: info.title, sym: d.sym }}, ch[leg], tvS, e.clientX, e.clientY, false);
   }});
-  td.addEventListener("mousemove", e => movePop(e.clientX, e.clientY));
-  td.addEventListener("mouseleave", hideOwnPop);
+  td.addEventListener("mouseleave", () => {{ pWin.__rfOverTrigger = false; scheduleHidePop(420); }});
+  td.addEventListener("dblclick", e => {{
+    e.preventDefault(); e.stopPropagation();
+    const d = DATA[rid]; if (d && d.sym) openInInspector(d.sym);
+  }});
 }});
 {_SELECTION_AND_CTX_JS}
 </script></body></html>"""
@@ -2967,14 +2911,28 @@ def _render_right_filter_sidebar() -> Dict[str, Any]:
         st.session_state["rf_filters"] = dict(DEFAULT_FILTERS)
     sf = st.session_state["rf_filters"]
     # Apply new defaults once to any existing open browser session
-    if not st.session_state.get("_rf_defaults_v4"):
+    if not st.session_state.get("_rf_defaults_v5"):
         sf["filter_ltp_on"] = True
         sf["filter_ltp_val"] = 1500.0
         sf["min_strike"] = 1000.0
         sf["max_lot"] = 300.0
         sf["use_stock_group"] = False
         sf["ma_type"] = "SMMA (RMA)"
-        st.session_state["_rf_defaults_v4"] = True
+        for _ck, _cv in (
+            ("chart_show_struct", True),
+            ("chart_show_mar", True),
+            ("chart_show_sm", True),
+            ("chart_show_rs", True),
+            ("chart_show_price_line", True),
+            ("chart_show_short_rib", True),
+            ("chart_show_long_rib", True),
+            ("chart_day_sep", True),
+            ("chart_fit_days", 6),
+            ("chart_bars", 160),
+            ("chart_popup_width", 750),
+        ):
+            sf.setdefault(_ck, _cv)
+        st.session_state["_rf_defaults_v5"] = True
 
     # Hidden checkbox powering CSS slide collapse (zero Python rerun!)
     st.html(
@@ -2990,7 +2948,7 @@ def _render_right_filter_sidebar() -> Dict[str, Any]:
         h2.markdown('<div style="font-size:1.0rem;font-weight:800;white-space:nowrap;">🎛️ Scanner Filters</div>', unsafe_allow_html=True)
         if h3.button("↺", key="rf_reset_btn", help="Reset all filters", use_container_width=True):
             st.session_state["rf_filters"] = dict(DEFAULT_FILTERS)
-            st.session_state["_rf_defaults_v4"] = True
+            st.session_state["_rf_defaults_v5"] = True
             for k in list(st.session_state.keys()):
                 if k.startswith("rfw_") or k.startswith("rfwc_"):
                     st.session_state.pop(k, None)
@@ -3087,7 +3045,27 @@ def _render_right_filter_sidebar() -> Dict[str, Any]:
 
             color_all_sm = st.checkbox("Fill All SM Rows", value=bool(sf["color_all_sm"]), key="rfw_fill_sm")
 
-        # Collapsible 3: Display & Columns
+        # Collapsible 3: Chart Settings (MomentumDesk-matched!)
+        _cf_days = int(sf.get("chart_fit_days", 6))
+        with st.expander(f"📈 Chart Settings · {_cf_days}d", expanded=False):
+            ch1, ch2 = st.columns(2, gap="small")
+            chart_show_struct = ch1.checkbox("MSH / MSL", value=bool(sf.get("chart_show_struct", True)), help="Show MSH / MSL pivot speech-bubble badges on candles.", key="rfw_ch_struct")
+            chart_show_mar = ch2.checkbox("MAR Tables", value=bool(sf.get("chart_show_mar", True)), help="Show stacked MAR-Short / MAR-Long tables beside Hover & Inspector charts.", key="rfw_ch_mar")
+            ch3, ch4 = st.columns(2, gap="small")
+            chart_show_sm = ch3.checkbox("SM Pane", value=bool(sf.get("chart_show_sm", True)), help="Show Strength Meter (SM) sub-pane.", key="rfw_ch_sm")
+            chart_show_rs = ch4.checkbox("RS / NIFTY", value=bool(sf.get("chart_show_rs", True)), help="Show RS / NIFTY vs SMA(50) sub-pane.", key="rfw_ch_rs")
+            ch5, ch6 = st.columns(2, gap="small")
+            chart_show_short_rib = ch5.checkbox("Short (3–15)", value=bool(sf.get("chart_show_short_rib", True)), help="Show blue Short MA Ribbon lines.", key="rfw_ch_srib")
+            chart_show_long_rib = ch6.checkbox("Long (30–60)", value=bool(sf.get("chart_show_long_rib", True)), help="Show slate Long MA Ribbon lines.", key="rfw_ch_lrib")
+            ch7, ch8 = st.columns(2, gap="small")
+            chart_show_price_line = ch7.checkbox("Price Line", value=bool(sf.get("chart_show_price_line", True)), help="Show dashed live LTP horizontal price line.", key="rfw_ch_pl")
+            chart_day_sep = ch8.checkbox("Day Grid", value=bool(sf.get("chart_day_sep", True)), help="Show subtle dashed vertical separators on >=15m charts.", key="rfw_ch_dsep")
+            ch9, ch10 = st.columns(2, gap="small")
+            chart_fit_days = ch9.number_input("Fit Days", min_value=2, max_value=15, value=int(sf.get("chart_fit_days", 6)), step=1, help="Auto-fit latest N trading days on open & ↺ Fit.", key="rfw_ch_fdays")
+            chart_bars = ch10.number_input("Candles", min_value=60, max_value=320, value=int(sf.get("chart_bars", 160)), step=20, help="Candles loaded per hover / popup chart.", key="rfw_ch_bars")
+            chart_popup_width = st.slider("Hover Chart Width (px)", min_value=480, max_value=1040, value=int(sf.get("chart_popup_width", 750)), step=20, help="Default width of the floating hover chart popup.", key="rfw_ch_pw")
+
+        # Collapsible 4: Display & Columns
         old_c = sf["cols"]
         old_c.pop("jstt", None)
         _active_col_keys = ("score", "setup", "ribbon", "breaks", "squeeze", "rib_time", "meter", "sm", "bo", "rs", "ext", "tv_scrip", "tp_scrip", "broker_scrip")
@@ -3129,7 +3107,19 @@ def _render_right_filter_sidebar() -> Dict[str, Any]:
         "show_meter_band": bool(show_meter_band), "meter_lower": float(meter_lower), "meter_upper": float(meter_upper),
         "filter_extremes": bool(filter_extremes), "sm_ext_high": float(sm_ext_high), "sm_ext_low": float(sm_ext_low),
         "show_time_hl": bool(show_time_hl), "time_hl_lower": int(time_hl_lower), "time_hl_upper": int(time_hl_upper),
-        "color_all_sm": bool(color_all_sm), "show_idx_tb": bool(show_idx_tb), "cols": cols,
+        "color_all_sm": bool(color_all_sm), "show_idx_tb": bool(show_idx_tb),
+        "chart_show_struct": bool(chart_show_struct),
+        "chart_show_mar": bool(chart_show_mar),
+        "chart_show_sm": bool(chart_show_sm),
+        "chart_show_rs": bool(chart_show_rs),
+        "chart_show_price_line": bool(chart_show_price_line),
+        "chart_show_short_rib": bool(chart_show_short_rib),
+        "chart_show_long_rib": bool(chart_show_long_rib),
+        "chart_day_sep": bool(chart_day_sep),
+        "chart_fit_days": int(chart_fit_days),
+        "chart_bars": int(chart_bars),
+        "chart_popup_width": int(chart_popup_width),
+        "cols": cols,
     }
     st.session_state["rf_filters"] = cfg
     return cfg
@@ -3143,6 +3133,10 @@ def main() -> None:
     theme_mode = get_active_theme_mode()
     t = THEMES[theme_mode]
     inject_theme_css(t)
+    # Publish TradingView Lightweight Charts once into window.parent for all tab iframes
+    _lwc_boot = publish_lwc_runtime_html()
+    if _lwc_boot:
+        components.html(_lwc_boot, height=0, scrolling=False)
 
     provider, access_token, ws_creds, creds = _get_auth_state()
     ensure_fresh_nse_json()
@@ -3354,13 +3348,39 @@ def main() -> None:
                     unsafe_allow_html=True,
                 )
 
-                # Creative 2D Trade-Capture Radar Map!
+                # Interactive Scroll-Zoom & Pan Ribbon Radar with live LWC hover previews!
                 radar_svg = _build_ribbon_radar_svg(df_spot, t)
                 if radar_svg:
                     with st.expander("🎯 Ribbon Radar — Spot Fresh Launchpad Setups at a Glance", expanded=True):
-                        st.markdown(
-                            f'<div class="rf-radar-card"><div class="rf-radar-title"><span>Bubble Size = Score · Color = <span style="color:#10b981;">● Bull</span> <span style="color:#8b5cf6;">● Squeeze</span> <span style="color:#ef4444;">● Bear</span></span><span style="color:{t["muted"]};font-weight:600;">Hover bubbles for exact signal</span></div>{radar_svg}</div>',
-                            unsafe_allow_html=True,
+                        _r_pop: Dict[str, Any] = {}
+                        _r_ch: Dict[str, Any] = {}
+                        _b_ts_r = _ts_to_epoch_ns(df_bench["timestamp"]) if (df_bench is not None and not df_bench.empty) else None
+                        _b_cl_r = df_bench["close"].to_numpy(dtype=float) if (df_bench is not None and not df_bench.empty) else None
+                        _ltp_r = load_ltp_cache()
+                        _kc_r = _key_field(provider)
+                        for _ri, _rr in enumerate(df_spot.sort_values("Score", ascending=False).to_dict("records")):
+                            _rsym = str(_rr.get("Symbol", ""))
+                            _rltp = float(_rr.get("LTP", 0.0) or 0.0)
+                            _rpct = float(_rr.get("% CHG", 0.0) or 0.0)
+                            _rtv = str(_rr.get("Tradingview Scrip", f"NSE:{_rsym},")).rstrip(",")
+                            _r_pop[_rsym] = {
+                                "name": _rsym, "tv": _rtv,
+                                "ltp": f"₹{_rltp:,.2f}", "pct": f"{_rpct:+.2f}%",
+                                "pctColor": t["kpi_green"] if _rpct > 0 else (t["kpi_red"] if _rpct < 0 else t["muted"]),
+                                "score": int(_rr.get("Score", 0)), "grade": str(_rr.get("Grade", "—")),
+                                "setup": str(_rr.get("Setup", "—")), "ribbon": str(_rr.get("Ribbon", "—")),
+                                "reasons": str(_rr.get("Reasons", "")),
+                                "marShort": _rr.get("mar_short", []), "marLong": _rr.get("mar_long", []),
+                            }
+                            if _ri < 60:
+                                _dfc_r = spot_candle_map.get(_rsym)
+                                if _dfc_r is not None and not _dfc_r.empty:
+                                    _pl_r = build_hover_chart_data(_dfc_r, _b_ts_r, _b_cl_r, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=max(60, min(180, int(cfg.get("chart_bars", 160)))), live_ltp=_ltp_r.get(str(_rr.get(_kc_r, ""))))
+                                    if _pl_r:
+                                        _r_ch[_rsym] = _pl_r
+                        components.html(
+                            build_ribbon_radar_html(df_spot, t, cfg["scan_tf"], radar_svg, _r_pop, _r_ch, chart_cfg=cfg),
+                            height=304, scrolling=False,
                         )
 
             hdr_l, hdr_r = st.columns([6.2, 1.0], vertical_alignment="center")
@@ -3506,8 +3526,12 @@ def main() -> None:
                 p1, p2 = st.columns([1.4, 3.6], vertical_alignment="center")
                 pick = p1.selectbox("Inspect Symbol", syms, key="insp_sym")
                 row = df_insp[df_insp["Symbol"] == pick].iloc[0].to_dict()
+                _insp_tv_raw = str(row.get("Tradingview Scrip", f"NSE:{pick},")).rstrip(",").strip()
+                _insp_tv_url = f"https://in.tradingview.com/chart/?symbol={_insp_tv_raw}&interval={cfg['scan_tf']}"
                 p2.markdown(
-                    f'<div style="padding-top:14px;font-size:0.86rem;color:{t["muted"]};">⚡ <b>Confluence Signals:</b> {html_lib.escape(str(row.get("Reasons") or "No active flags"))}</div>',
+                    f'<div style="padding-top:12px;font-size:0.86rem;color:{t["muted"]};">'
+                    f'<a href="{_insp_tv_url}" target="_blank" rel="noopener" style="font-weight:800;font-size:1.05rem;color:{t["text"]};text-decoration:none;border-bottom:1.5px dotted #2563eb;margin-right:10px;" title="Open {html_lib.escape(pick)} in TradingView">📈 {html_lib.escape(pick)} ↗</a>'
+                    f'⚡ <b>Confluence:</b> {html_lib.escape(str(row.get("Reasons") or "No active flags"))}</div>',
                     unsafe_allow_html=True,
                 )
 
@@ -3527,17 +3551,32 @@ def main() -> None:
                     unsafe_allow_html=True,
                 )
 
-                col_ch, col_ms, col_ml = st.columns([2.7, 1.0, 1.0])
+                # Interactive chart + optional vertical MAR-Short ABOVE MAR-Long stack (matches Visible chart.txt!)
+                _show_insp_mar = bool(cfg.get("chart_show_mar", True))
+                if _show_insp_mar:
+                    col_ch, col_mar = st.columns([3.55, 1.0], gap="small")
+                else:
+                    col_ch = st.container()
+                    col_mar = None
+
                 with col_ch:
                     df_c = spot_candle_map.get(pick)
                     b_ts = _ts_to_epoch_ns(df_bench["timestamp"]) if (df_bench is not None and not df_bench.empty) else None
                     b_cl = df_bench["close"].to_numpy(dtype=float) if (df_bench is not None and not df_bench.empty) else None
-                    ch_payload = build_hover_chart_data(df_c, b_ts, b_cl, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=68)
-                    st.markdown(_build_full_svg_chart(ch_payload, t, width=720, height=400), unsafe_allow_html=True)
+                    _insp_bars = max(int(cfg.get("chart_bars", 160)), 180 if str(cfg["scan_tf"]) == "D" else 260)
+                    ch_payload = build_hover_chart_data(df_c, b_ts, b_cl, tf_label=cfg["scan_tf"], ma_type=cfg["ma_type"], max_bars=_insp_bars)
+                    _lwc_html = build_inspector_lwc_html(pick, ch_payload, _insp_tv_url, t, chart_cfg=cfg)
+                    if _lwc_html:
+                        _ih1 = 316 + (0 if cfg.get("chart_show_sm", True) else 48) + (0 if cfg.get("chart_show_rs", True) else 54)
+                        _ih2 = 96 if cfg.get("chart_show_sm", True) else 0
+                        _ih3 = 106 if cfg.get("chart_show_rs", True) else 0
+                        components.html(_lwc_html, height=_ih1 + _ih2 + _ih3 + 48, scrolling=False)
+                    else:
+                        st.markdown(_build_full_svg_chart(ch_payload, t, width=920, height=420), unsafe_allow_html=True)
 
-                def _render_pos_html(title: str, items: List[Dict[str, Any]]) -> str:
+                def _render_pos_html(title: str, items: List[Dict[str, Any]], accent: str = "#60a5fa") -> str:
                     if not items:
-                        return f"<div style='color:{t['muted']};font-size:0.82rem;'>No data</div>"
+                        return f"<div style='color:{t['muted']};font-size:0.80rem;'>No data</div>"
                     ma_rows = [x for x in items if not x["is_ltp"]]
                     max_abs = max([0.25] + [abs(float(x["pct"])) for x in ma_rows])
                     bull_b = sum(1 for x in ma_rows if x.get("broken"))
@@ -3552,34 +3591,43 @@ def main() -> None:
                     for r in items:
                         if r["is_ltp"]:
                             trs.append(
-                                f'<tr style="background:rgba(37,99,235,0.14);color:#1d4ed8;font-weight:800;">'
-                                f'<td style="white-space:nowrap;">LTP <span style="font-size:0.72rem;opacity:0.8;">#{ltp_rank}/{len(items)}</span></td>'
-                                f'<td style="white-space:nowrap;">{r["val"]:,.2f}</td>'
-                                f'<td style="white-space:nowrap;">—</td></tr>'
+                                f'<tr style="background:rgba(37,99,235,0.09);color:#1d4ed8;font-weight:800;border-top:1px solid rgba(37,99,235,0.16);">'
+                                f'<td style="white-space:nowrap;padding:4px 7px;">LTP <span style="font-size:0.68rem;opacity:0.85;">#{ltp_rank}/{len(items)}</span></td>'
+                                f'<td style="white-space:nowrap;padding:4px 6px;text-align:right;">{r["val"]:,.1f}</td>'
+                                f'<td style="white-space:nowrap;padding:4px 7px;text-align:right;">—</td></tr>'
                             )
                             continue
                         p = float(r["pct"])
                         is_brk = (not is_clean) and (r.get("bear_broken") if is_bear else r.get("broken"))
-                        bg = t["amber_bg"] if is_brk else ((t["green_bg"] if p >= 0 else "rgba(100,116,139,0.10)") if r["period"] == 5 else "transparent")
+                        bg = "rgba(245,158,11,0.10)" if is_brk else (("rgba(16,185,129,0.08)" if p >= 0 else "rgba(239,68,68,0.06)") if r["period"] == 5 else "transparent")
                         bar_c = "#10b981" if p >= 0 else "#ef4444"
                         bar_w = min(100, int(round(abs(p) / max_abs * 100)))
-                        dot = f' <span style="color:{bar_c};">●</span>' if r["period"] == 5 else (' <span style="color:#d97706;">!</span>' if is_brk else "")
+                        dot = f' <span style="color:{bar_c};font-size:0.65rem;">●</span>' if r["period"] == 5 else (' <span style="color:#d97706;font-size:0.68rem;">!</span>' if is_brk else "")
                         trs.append(
                             f'<tr style="background:{bg};">'
-                            f'<td style="white-space:nowrap;font-weight:700;">{html_lib.escape(r["label"])}{dot}</td>'
-                            f'<td style="white-space:nowrap;">{r["val"]:,.2f}</td>'
-                            f'<td style="white-space:nowrap;color:{bar_c};font-weight:700;">'
-                            f'<span style="display:inline-block;width:30px;height:5px;border-radius:999px;background:rgba(148,163,184,0.22);vertical-align:middle;margin-right:4px;overflow:hidden;">'
+                            f'<td style="white-space:nowrap;font-weight:700;padding:3.5px 7px;">{html_lib.escape(r["label"])}{dot}</td>'
+                            f'<td style="white-space:nowrap;padding:3.5px 6px;text-align:right;">{r["val"]:,.1f}</td>'
+                            f'<td style="white-space:nowrap;color:{bar_c};font-weight:700;padding:3.5px 7px;text-align:right;">'
+                            f'<span style="display:inline-block;width:28px;height:4.5px;border-radius:999px;background:rgba(148,163,184,0.20);vertical-align:middle;margin-right:4px;overflow:hidden;">'
                             f'<span style="display:block;width:{bar_w}%;height:100%;background:{bar_c};border-radius:999px;"></span></span>'
                             f'{p:+.2f}%</td></tr>'
                         )
-                    badge = f'<span style="float:right;background:{ord_bg};color:{ord_tx};padding:1px 7px;border-radius:999px;font-size:0.70rem;font-weight:800;">{ord_txt}</span>'
-                    return f'<table class="rf-pos-tbl"><thead><tr><th colspan="3" style="text-align:left;white-space:nowrap;">{title}{badge}</th></tr><tr><th>MA</th><th>Value</th><th>Dist %</th></tr></thead><tbody>{"".join(trs)}</tbody></table>'
+                    badge = f'<span style="float:right;background:{ord_bg};color:{ord_tx};padding:1px 6px;border-radius:999px;font-size:0.64rem;font-weight:800;">{ord_txt}</span>'
+                    return (
+                        f'<table class="rf-pos-tbl" style="width:100%;border-top:2.5px solid {accent};border-radius:9px;overflow:hidden;font-size:0.74rem;box-shadow:0 1px 3px rgba(15,23,42,0.04);">'
+                        f'<thead><tr><th colspan="3" style="text-align:left;white-space:nowrap;padding:5px 7px;background:#f8fafc;">{title}{badge}</th></tr></thead>'
+                        f'<tbody>{"".join(trs)}</tbody></table>'
+                    )
 
-                with col_ms:
-                    st.markdown(_render_pos_html("MAR-Short (3–15)", row.get("mar_short", [])), unsafe_allow_html=True)
-                with col_ml:
-                    st.markdown(_render_pos_html("MAR-Long (30–60)", row.get("mar_long", [])), unsafe_allow_html=True)
+                if col_mar is not None:
+                    with col_mar:
+                        st.markdown(
+                            '<div style="display:flex;flex-direction:column;gap:8px;">'
+                            + _render_pos_html("MAR-Short", row.get("mar_short", []), accent="#60a5fa")
+                            + _render_pos_html("MAR-Long", row.get("mar_long", []), accent="#94a3b8")
+                            + '</div>',
+                            unsafe_allow_html=True,
+                        )
 
                 st.markdown(
                     """
