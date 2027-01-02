@@ -160,6 +160,10 @@ body{{margin:0;padding:0 0 4px;background:transparent;color:{t['text']};}}
 #tv-time-pill{{position:absolute;bottom:2px;transform:translateX(-50%);background:#0f172a;color:#ffffff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:3px;white-space:nowrap;z-index:14;pointer-events:none;display:none;font-variant-numeric:tabular-nums;}}
 .pane{{position:relative;width:100%;border-bottom:1px solid #e6edf5;}}
 .pane.last{{border-bottom:none;}}
+.pane .tv-lightweight-charts table td:last-child,
+.pane .tv-lightweight-charts table td:last-child canvas,
+#p3 .tv-lightweight-charts table tr:last-child td,
+#p3 .tv-lightweight-charts table tr:last-child canvas{{touch-action:none !important;}}
 .ov-cv{{position:absolute;inset:0;z-index:6;pointer-events:none;}}
 .leg{{position:absolute;top:5px;left:8px;max-width:calc(100% - 208px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;z-index:10;pointer-events:none;background:rgba(255,255,255,0.88);backdrop-filter:blur(2px);padding:2px 6px;border-radius:4px;font-size:10.3px;font-weight:700;color:#475569;display:flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums;}}
 .tf-chip{{background:#f1f5f9;border:1px solid #cbd5e1;color:#0f172a;padding:1px 6px;border-radius:4px;font-size:9.8px;font-weight:800;flex-shrink:0;}}
@@ -265,7 +269,7 @@ const baseOpts = (el, showTime) => ({{
       return "";
     }},
   }},
-  handleScroll: {{ mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false }},
+  handleScroll: {{ mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true }},
   handleScale: {{ axisPressedMouseMove: {{ time: true, price: true }}, mouseWheel: true, pinch: true }},
 }});
 
@@ -435,12 +439,18 @@ const bindPSWheel = (chart, el, seriesList, defaultMargins, onRedraw) => {{
     if (isFinite(nMn) && isFinite(nMx) && (nMx - nMn) > 1e-6) applyPr({{ minValue: nMn, maxValue: nMx }});
   }}, {{ capture: true, passive: false }});
   el.addEventListener("pointerdown", (e) => {{
-    const r = el.getBoundingClientRect();
-    const axisW = chart.priceScale("right").width() || 68;
-    if ((e.clientX - r.left) >= (r.width - axisW) && pr) {{
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (e.target && e.target.closest && e.target.closest("button")) return;
+    if (pr !== null) {{
       chart.priceScale("right").applyOptions({{ autoScale: false }});
       seriesList.forEach(s => {{ if (s) s.applyOptions({{ autoscaleInfoProvider: (base) => base() }}); }});
       pr = null;
+    }} else {{
+      const r = el.getBoundingClientRect();
+      const axisW = chart.priceScale("right").width() || 68;
+      if ((e.clientX - r.left) < (r.width - axisW)) {{
+        chart.priceScale("right").applyOptions({{ autoScale: false }});
+      }}
     }}
   }}, {{ capture: true }});
   el.addEventListener("dblclick", (e) => {{
@@ -595,6 +605,10 @@ def get_portal_css(t: Dict[str, str]) -> str:
 #rf-global-pop .lwc-shell {{ position: relative; background: #fff; border: 1px solid #d5dce6; border-radius: 8px; overflow: hidden; }}
 #rf-global-pop .lwc-pane {{ position: relative; width: 100%; border-bottom: 1px solid #e6edf5; }}
 #rf-global-pop .lwc-pane.last {{ border-bottom: none; }}
+#rf-global-pop .lwc-pane .tv-lightweight-charts table td:last-child,
+#rf-global-pop .lwc-pane .tv-lightweight-charts table td:last-child canvas,
+#rf-global-pop .lwc-pane.last .tv-lightweight-charts table tr:last-child td,
+#rf-global-pop .lwc-pane.last .tv-lightweight-charts table tr:last-child canvas {{ touch-action: none !important; }}
 #rf-global-pop .ov-cv {{ position: absolute; inset: 0; z-index: 6; pointer-events: none; }}
 #rf-global-pop .lwc-leg {{
   position: absolute; top: 3px; left: 6px; z-index: 10; pointer-events: none;
@@ -724,8 +738,8 @@ function syncChartCfgFromHost() {
   }
 }
 syncChartCfgFromHost();
-if (pWin.__rfPopBindVer !== 5) {
-  pWin.__rfPopBindVer = 5;
+if (pWin.__rfPopBindVer !== 6) {
+  pWin.__rfPopBindVer = 6;
   pWin.__rfOverPop = false;
   pWin.__rfOverTrigger = false;
   pWin.__rfInteracting = false;
@@ -791,6 +805,8 @@ if (pWin.__rfPopBindVer !== 5) {
   pop.addEventListener("mousemove", _markOver);
   pop.addEventListener("pointerdown", ev => { _markOver(ev); pWin.__rfInteracting = true; });
   pWin.addEventListener("pointerup", () => { pWin.__rfInteracting = false; });
+  pWin.addEventListener("pointercancel", () => { pWin.__rfInteracting = false; });
+  pWin.addEventListener("blur", () => { pWin.__rfInteracting = false; });
   pop.addEventListener("pointerleave", () => { pWin.__rfOverPop = false; if (!pWin.__rfResizing && !pWin.__rfInteracting) _sched(320); });
   pop.addEventListener("mouseleave", () => { pWin.__rfOverPop = false; if (!pWin.__rfResizing && !pWin.__rfInteracting) _sched(320); });
 }
@@ -1223,11 +1239,17 @@ function create3PaneLwcInstance(container, initW, h1, h2, h3, showLogo) {
       if (isFinite(nMn) && isFinite(nMx) && (nMx - nMn) > 1e-6) applyPr({ minValue: nMn, maxValue: nMx });
     }, { capture: true, passive: false });
     el.addEventListener("pointerdown", e => {
-      const r = el.getBoundingClientRect(), axisW = chart.priceScale("right").width() || 56;
-      if ((e.clientX - r.left) >= (r.width - axisW) && pr) {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest("button")) return;
+      if (pr !== null) {
         chart.priceScale("right").applyOptions({ autoScale: false });
         seriesList.forEach(s => { if (s) s.applyOptions({ autoscaleInfoProvider: (base) => base() }); });
         pr = null;
+      } else {
+        const r = el.getBoundingClientRect(), axisW = chart.priceScale("right").width() || 56;
+        if ((e.clientX - r.left) < (r.width - axisW)) {
+          chart.priceScale("right").applyOptions({ autoScale: false });
+        }
       }
     }, { capture: true });
     el.addEventListener("dblclick", e => {
@@ -1270,11 +1292,12 @@ function create3PaneLwcInstance(container, initW, h1, h2, h3, showLogo) {
     state.syncingR = false;
     pWin.requestAnimationFrame(state.drawOv);
   };
+  state.freePan = true;
   return state;
 }
 function ensurePopLwc(stageEl) {
-  if (pWin.__rfPopLwc && pWin.__rfPopLwc.shell && stageEl.contains(pWin.__rfPopLwc.shell)) return pWin.__rfPopLwc;
-  if (pWin.__rfPopLwc && pWin.__rfPopLwc.shell) { stageEl.innerHTML = ""; stageEl.appendChild(pWin.__rfPopLwc.shell); return pWin.__rfPopLwc; }
+  if (pWin.__rfPopLwc && pWin.__rfPopLwc.freePan && pWin.__rfPopLwc.shell && stageEl.contains(pWin.__rfPopLwc.shell)) return pWin.__rfPopLwc;
+  if (pWin.__rfPopLwc && pWin.__rfPopLwc.freePan && pWin.__rfPopLwc.shell) { stageEl.innerHTML = ""; stageEl.appendChild(pWin.__rfPopLwc.shell); return pWin.__rfPopLwc; }
   const st = create3PaneLwcInstance(stageEl, stageEl.clientWidth || 540, 224, 78, 86, true);
   if (st) pWin.__rfPopLwc = st;
   return st;
